@@ -343,11 +343,12 @@ pub fn render_rgba8(
         // Arbeitsraum).
         effected
     } else {
+        // Ohne `as_shot_wb_coeffs`: der Aufnahme-Weißabgleich steckt
+        // schon in `effected` (PLAN Phase 44 S7).
         masks::apply_all(
             &effected,
             linear.width,
             linear.height,
-            linear.as_shot_wb_coeffs,
             &edl.masks,
             &edl.mask_groups,
         )
@@ -517,6 +518,122 @@ mod tests {
         }
     }
 
+    /// Maske, die das ganze Bild deckt (Radialverlauf mit riesigem
+    /// Radius, wie in `stages::masks`' Tests).
+    fn full_coverage_mask(adjustments: crate::edl::v3::MaskAdjustments) -> crate::edl::v3::Mask {
+        use crate::edl::v3::{
+            BlendMode, Mask, MaskCombine, MaskComponent, MaskGeometry, OverlayColor,
+        };
+        Mask {
+            id: "voll".to_string(),
+            name: "Voll".to_string(),
+            components: vec![MaskComponent {
+                geometry: MaskGeometry::RadialGradient {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 10.0,
+                    radius_y: 10.0,
+                    angle_degrees: 0.0,
+                    feather: 0.0,
+                },
+                combine: MaskCombine::Add,
+                invert: false,
+            }],
+            adjustments,
+            opacity: 100.0,
+            feather: 0.0,
+            invert: false,
+            blend_mode: BlendMode::Normal,
+            visible: true,
+            group_id: None,
+            overlay_color: OverlayColor::Red,
+        }
+    }
+
+    /// PLAN Phase 44 S7: Masken laufen nach dem globalen Weißabgleich
+    /// und dürfen die Aufnahme-Koeffizienten nicht ein zweites Mal
+    /// anwenden. Bei RAW (Koeffizienten ≠ 1) hat sich sonst selbst eine
+    /// neutrale Maske ihren Bereich umgefärbt — hier R ×2 und B ×1,5.
+    #[test]
+    fn neutral_mask_on_raw_does_not_apply_as_shot_white_balance_twice() {
+        let linear = LinearImage {
+            as_shot_wb_coeffs: [2.0, 1.0, 1.5, 1.0],
+            ..flat_gray_linear_image(0.1)
+        };
+        let without_mask = EdlV4::neutral();
+        let with_mask = EdlV4 {
+            masks: vec![full_coverage_mask(
+                crate::edl::v3::MaskAdjustments::neutral(),
+            )],
+            ..EdlV4::neutral()
+        };
+
+        let reference = render_rgba8(None, &linear, &without_mask).expect("ohne Maske");
+        let masked = render_rgba8(None, &linear, &with_mask).expect("mit Maske");
+
+        // Vorbedingung: der Aufnahme-Weißabgleich wirkt überhaupt, sonst
+        // wäre der Vergleich unten nichtssagend.
+        assert!(
+            reference.pixels[0] > reference.pixels[1],
+            "R muss nach dem Weißabgleich heller sein als G: {:?}",
+            &reference.pixels[..4]
+        );
+        for (i, (a, b)) in masked
+            .pixels
+            .iter()
+            .zip(reference.pixels.iter())
+            .enumerate()
+        {
+            assert!(
+                a.abs_diff(*b) <= 1,
+                "Kanal {i}: mit neutraler Maske {a}, ohne Maske {b}"
+            );
+        }
+    }
+
+    /// Eine Weißabgleich-Verschiebung in der Maske wirkt relativ zum
+    /// bereits abgeglichenen Bild — unabhängig davon, welche
+    /// Aufnahme-Koeffizienten das Foto hat. Verglichen wird das
+    /// Verhältnis Maske/ohne Maske je Kanal bei RAW-Koeffizienten mit
+    /// demselben Verhältnis bei Koeffizienten 1.
+    #[test]
+    fn mask_white_balance_shift_is_relative_to_the_balanced_image() {
+        let mut adjustments = crate::edl::v3::MaskAdjustments::neutral();
+        adjustments.basic.white_balance = WhiteBalanceAdjustment {
+            temp_shift_kelvin: 1500.0,
+            tint_shift: 0.0,
+        };
+        let with_mask = EdlV4 {
+            masks: vec![full_coverage_mask(adjustments)],
+            ..EdlV4::neutral()
+        };
+
+        let ratios = |coeffs: [f32; 4]| -> [f32; 3] {
+            let linear = LinearImage {
+                as_shot_wb_coeffs: coeffs,
+                ..flat_gray_linear_image(0.1)
+            };
+            let plain = render_rgba8(None, &linear, &EdlV4::neutral()).expect("ohne Maske");
+            let masked = render_rgba8(None, &linear, &with_mask).expect("mit Maske");
+            std::array::from_fn(|c| f32::from(masked.pixels[c]) / f32::from(plain.pixels[c]))
+        };
+
+        let raw = ratios([2.0, 1.0, 1.5, 1.0]);
+        let unit = ratios([1.0, 1.0, 1.0, 1.0]);
+        assert!(
+            unit[0] > 1.0 && unit[2] < 1.0,
+            "Verschiebung wirkt: {unit:?}"
+        );
+        for c in 0..3 {
+            assert!(
+                (raw[c] - unit[c]).abs() < 0.05,
+                "Kanal {c}: Verhältnis bei RAW {}, bei Koeffizienten 1 {}",
+                raw[c],
+                unit[c]
+            );
+        }
+    }
+
     /// Phase 9 Schritt 7 (Node-Editor): eine deaktivierte Stufe muss sich
     /// nicht auswirken, selbst wenn ihre Regler nicht neutral stehen —
     /// hier am Beispiel der Belichtungsstufe (`stage_enabled.basic`),
@@ -664,6 +781,51 @@ mod tests {
         }
     }
 
+    /// Hält die drei Timing-Tests unten voneinander fern. Jeder belegt
+    /// alle Kerne (rayon, und auf einem Software-Adapter auch der „GPU"-
+    /// Lauf); parallel gestartet messen sie sich gegenseitig mit.
+    static TIMING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn timing_lock() -> std::sync::MutexGuard<'static, ()> {
+        // Ein fehlgeschlagener Timing-Test vergiftet den Mutex; die
+        // übrigen sollen trotzdem messen statt mitzufallen.
+        TIMING_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Zeitschranke für die GPU-Messung der Timing-Tests unten.
+    ///
+    /// Ohne Grafikkarte wählt wgpu einen Software-Rasterisierer
+    /// (`DeviceType::Cpu`): unter Windows WARP („Microsoft Basic Render
+    /// Driver"), unter Linux llvmpipe. Dort misst der Test eine
+    /// CPU-Emulation der GPU unter der Last der parallel laufenden Tests,
+    /// keine GPU. Gemessen (CI-Lauf 38175150273 und lokal mit
+    /// erzwungenem WARP, je 2048×1365):
+    ///
+    /// | Test | llvmpipe (CI) | WARP (CI) | WARP (lokal, 4 Läufe) |
+    /// | --- | --- | --- | --- |
+    /// | Standardkante | 0,27 s | 5,55 s | 5,0–5,1 s |
+    /// | alle Phase-4-Stufen | 2,6 s | 58,5 s | 66–81 s |
+    /// | fünf Masken | 6,1 s | 11,8 s | 8,6–10,6 s |
+    ///
+    /// WARP ist also bis zu rund 25× langsamer als llvmpipe und streut
+    /// zwischen Läufen um ±20 %. Ein Aufwärmlauf hilft nicht: der erste
+    /// Lauf war nicht langsamer als die folgenden, die Zeit steckt in der
+    /// Ausführung, nicht in der Shader-Übersetzung. Deshalb gilt für
+    /// Software-Adapter eine eigene, großzügige Schranke, die nur Hänger
+    /// und grobe Ausreißer fängt; auf echter Hardware bleibt die
+    /// ursprüngliche Schranke. Die Messung des CPU-Rückfalls behält ihre
+    /// Schranke auf allen Plattformen.
+    fn gpu_time_limit(ctx: &GpuContext, hardware_ms: u64, software_ms: u64) -> std::time::Duration {
+        let ms = if ctx.adapter_info.device_type == wgpu::DeviceType::Cpu {
+            software_ms
+        } else {
+            hardware_ms
+        };
+        std::time::Duration::from_millis(ms)
+    }
+
     /// Ehrliche Performance-Messung für das 16-ms-Ziel (`SPEC.md` §2.4,
     /// `PLAN.md` Phase 2 Schritt 7): misst nur `render_rgba8` selbst (der
     /// Teil, der bei *jedem* Regler-Tick läuft — der teure Dekodier-Schritt
@@ -678,6 +840,7 @@ mod tests {
     /// `DECISIONS.md`, Ehrlichkeits-Hinweis unten).
     #[test]
     fn render_rgba8_timing_on_synthetic_standard_edge_image() {
+        let _serial = timing_lock();
         let ctx = GpuContext::new_blocking().ok();
         if ctx.is_none() {
             eprintln!("übersprungen: kein GPU-Adapter in dieser Umgebung verfügbar");
@@ -722,9 +885,11 @@ mod tests {
             // Sehr großzügige Schranke (kein hartes 16-ms-Versprechen,
             // siehe Doku oben) — soll nur eine eklatante Regression
             // fangen, nicht auf dieser Sandbox-Hardware kalibriert sein.
+            // Software-Adapter: siehe `gpu_time_limit`.
+            let limit = gpu_time_limit(ctx, 2000, 30_000);
             assert!(
-                elapsed.as_millis() < 2000,
-                "GPU-Rendering ungewöhnlich langsam: {elapsed:?}"
+                elapsed < limit,
+                "GPU-Rendering ungewöhnlich langsam: {elapsed:?} (Schranke {limit:?})"
             );
         }
 
@@ -752,6 +917,7 @@ mod tests {
     /// Sandbox, generöse Zeitschranke nur als Regressionswächter).
     #[test]
     fn render_rgba8_timing_with_all_phase4_stages_active() {
+        let _serial = timing_lock();
         let ctx = GpuContext::new_blocking().ok();
         if ctx.is_none() {
             eprintln!("übersprungen: kein GPU-Adapter in dieser Umgebung verfügbar");
@@ -923,9 +1089,13 @@ mod tests {
             // echte GPU-Hardware. Die Schranke ist entsprechend großzügig
             // gewählt (reiner Regressionswächter, keine Aussage über das
             // 16-ms-Ziel auf echter Hardware, siehe Moduldoku oben).
+            // Unter Windows ohne Grafikkarte läuft dieselbe Arbeit auf
+            // WARP, rund 25× langsamer als llvmpipe — siehe
+            // `gpu_time_limit`.
+            let limit = gpu_time_limit(ctx, 10_000, 240_000);
             assert!(
-                elapsed.as_millis() < 10_000,
-                "GPU-Rendering mit allen Phase-4-Stufen ungewöhnlich langsam: {elapsed:?}"
+                elapsed < limit,
+                "GPU-Rendering mit allen Phase-4-Stufen ungewöhnlich langsam: {elapsed:?} (Schranke {limit:?})"
             );
         }
 
@@ -954,6 +1124,7 @@ mod tests {
     /// Regressionswächter, kein hartes 16-ms-Versprechen).
     #[test]
     fn render_rgba8_timing_with_several_masks_active() {
+        let _serial = timing_lock();
         use crate::edl::{
             BlendMode, ColorGradingAdjustment, ColorGradingWheel, ColorMixerAdjustment,
             ColorMixerRegion, CurveChannel, CurvesAdjustment, DetailsAdjustment, HslAdjustment,
@@ -1136,9 +1307,10 @@ mod tests {
             // selbst — läuft also ohnehin komplett CPU-seitig, egal ob
             // `ctx` gesetzt ist; die Schranke deckt trotzdem den Fall ab,
             // in dem ein künftiger GPU-Pfad hinzukommt).
+            let limit = gpu_time_limit(ctx, 20_000, 60_000);
             assert!(
-                elapsed.as_millis() < 20_000,
-                "GPU-Rendering mit fünf aktiven Masken ungewöhnlich langsam: {elapsed:?}"
+                elapsed < limit,
+                "GPU-Rendering mit fünf aktiven Masken ungewöhnlich langsam: {elapsed:?} (Schranke {limit:?})"
             );
         }
 

@@ -2104,3 +2104,23 @@ Nutzer-Einspruch zu Phase 43: „settings ist im falschen Ordner".
 - **E4 — `tools/setup-claude-global.mjs`.** Fuer das eine, das global
   bleiben muss. Ueberschreibt nichts; alle vier Zweige geprueft.
   ✔ erledigt
+
+## Phase 45 — CI unter Windows, Masken-Weißabgleich
+
+- **C1 — Zwei Timing-Tests unter Windows rot.**
+  `render_rgba8_timing_on_synthetic_standard_edge_image` (5,6 s bei
+  Schranke 2 s) und `…_with_all_phase4_stages_active` (58,5 s bei 10 s),
+  CI-Lauf 38175150273. Ursache: der Windows-Runner hat keine GPU, wgpu
+  nimmt WARP („Microsoft Basic Render Driver“, `DeviceType::Cpu`), rund
+  25× langsamer als llvmpipe unter Linux. Lokal mit erzwungenem WARP
+  nachgestellt; ein Aufwärmlauf ändert nichts (Ausführung, nicht
+  Shader-Übersetzung). Software-Adapter bekommen eine eigene GPU-Schranke
+  (`gpu_time_limit`), echte Hardware und der CPU-Rückfall behalten ihre;
+  die drei Timing-Tests laufen nacheinander statt gegeneinander.
+  ✔ erledigt
+- **S7 (aus Phase 44 Renderpfad, ADR-0084 „Befund“) — Masken wenden den
+  Aufnahme-Weißabgleich nicht mehr doppelt an.** `masks::apply_all`
+  bekommt keine `as_shot_wb_coeffs` mehr, die Maske rechnet ihre
+  Weißabgleich-Verschiebung relativ zum abgeglichenen Bild.
+  Regressionstests in `develop.rs`, ohne Korrektur rot (R 170 statt
+  124). ✔ erledigt

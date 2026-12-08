@@ -57,27 +57,19 @@ pub fn apply_all(
     pixels: &[f32],
     width: u32,
     height: u32,
-    as_shot_wb_coeffs: [f32; 4],
     masks: &[Mask],
     groups: &[MaskGroup],
 ) -> Vec<f32> {
     let mut current = pixels.to_vec();
     for mask in visible_masks(masks, groups) {
-        current = apply_one(&current, width, height, as_shot_wb_coeffs, mask);
+        current = apply_one(&current, width, height, mask);
     }
     current
 }
 
-fn apply_one(
-    pixels: &[f32],
-    width: u32,
-    height: u32,
-    as_shot_wb_coeffs: [f32; 4],
-    mask: &Mask,
-) -> Vec<f32> {
+fn apply_one(pixels: &[f32], width: u32, height: u32, mask: &Mask) -> Vec<f32> {
     let alpha = compose_mask_alpha(mask, pixels, width, height);
-    let adjusted =
-        apply_mask_adjustments(pixels, width, height, as_shot_wb_coeffs, &mask.adjustments);
+    let adjusted = apply_mask_adjustments(pixels, width, height, &mask.adjustments);
     pixels
         .par_chunks_exact(3)
         .zip(adjusted.par_chunks_exact(3))
@@ -163,14 +155,21 @@ fn clip_color(c: [f32; 3]) -> [f32; 3] {
 /// Kopie von `pixels` an — dieselben Stufenfunktionen wie die globale
 /// Pipeline in `develop.rs`, nur mit `adjustments` statt dem globalen
 /// EDL-Anteil.
+///
+/// Der Weißabgleich der Maske ist eine Verschiebung relativ zum bereits
+/// abgeglichenen Bild: Masken laufen nach `basic_fused`, das den
+/// Aufnahme-Weißabgleich schon angewendet hat. Deshalb rechnet die Maske
+/// mit Einheits-Koeffizienten statt mit `as_shot_wb_coeffs` — sonst
+/// färbte bei RAW (Koeffizienten ≠ 1) selbst eine neutrale Maske ihren
+/// Bereich um (PLAN Phase 44 S7).
 fn apply_mask_adjustments(
     pixels: &[f32],
     width: u32,
     height: u32,
-    as_shot_wb_coeffs: [f32; 4],
     adjustments: &MaskAdjustments,
 ) -> Vec<f32> {
-    let wb_gains = white_balance::compute_gains(as_shot_wb_coeffs, adjustments.basic.white_balance);
+    let wb_gains =
+        white_balance::compute_gains([1.0, 1.0, 1.0, 1.0], adjustments.basic.white_balance);
     let toned = basic_fused::apply_cpu(pixels, wb_gains, &adjustments.basic);
 
     let textured = if adjustments.basic.texture == 0.0 && adjustments.basic.clarity == 0.0 {
@@ -724,14 +723,7 @@ mod tests {
         adjustments.basic.contrast = 15.0;
 
         let mask = full_coverage_mask(adjustments.clone());
-        let via_mask = apply_all(
-            &pixels,
-            2,
-            2,
-            [1.0, 1.0, 1.0, 1.0],
-            std::slice::from_ref(&mask),
-            &[],
-        );
+        let via_mask = apply_all(&pixels, 2, 2, std::slice::from_ref(&mask), &[]);
 
         let wb_gains =
             white_balance::compute_gains([1.0, 1.0, 1.0, 1.0], adjustments.basic.white_balance);
@@ -749,14 +741,7 @@ mod tests {
         mask.visible = false;
         mask.adjustments.basic.exposure_ev = 2.0;
 
-        let result = apply_all(
-            &pixels,
-            2,
-            2,
-            [1.0, 1.0, 1.0, 1.0],
-            std::slice::from_ref(&mask),
-            &[],
-        );
+        let result = apply_all(&pixels, 2, 2, std::slice::from_ref(&mask), &[]);
         assert_eq!(result, pixels);
     }
 
@@ -775,14 +760,7 @@ mod tests {
             visible: false,
         }];
 
-        let result = apply_all(
-            &pixels,
-            2,
-            2,
-            [1.0, 1.0, 1.0, 1.0],
-            std::slice::from_ref(&mask),
-            &groups,
-        );
+        let result = apply_all(&pixels, 2, 2, std::slice::from_ref(&mask), &groups);
         assert_eq!(result, pixels);
     }
 
@@ -794,14 +772,7 @@ mod tests {
         let mut mask = full_coverage_mask(adjustments);
         mask.opacity = 0.0;
 
-        let result = apply_all(
-            &pixels,
-            2,
-            2,
-            [1.0, 1.0, 1.0, 1.0],
-            std::slice::from_ref(&mask),
-            &[],
-        );
+        let result = apply_all(&pixels, 2, 2, std::slice::from_ref(&mask), &[]);
         for (a, b) in result.iter().zip(pixels.iter()) {
             assert!((a - b).abs() < 1e-5);
         }

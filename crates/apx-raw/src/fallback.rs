@@ -67,7 +67,7 @@ pub fn decode(path: &Path, max_edge: Option<u32>) -> Result<DecodedImage> {
     if let Some(edge) = max_edge {
         let (w, h) = (image.width(), image.height());
         if w.max(h) > edge {
-            image = image.resize(edge, edge, image::imageops::FilterType::Lanczos3);
+            image = crate::resize::dynamic_to_edge(&image, edge);
         }
     }
 

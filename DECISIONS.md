@@ -113,6 +113,8 @@ er liegt, damit jede ADR-Nummer auffindbar bleibt.
 - **ADR-0080: Die Schranke aus ADR-0077 hat es verdoppelt** — unten
 - **ADR-0081 — Die Luftballons sind ersatzlos entfallen** — unten
 - **ADR-0082: Token-Audit — verbindliche Arbeitsregeln, Projekt-Einstellungen, geteilte Entscheidungsdatei** — unten
+- **ADR-0083: Dekodieren 4- bis 6-mal schneller, Zielkante nach sichtbarer Bildgröße** — unten
+- **ADR-0084: Renderpfad — vorbelegte Puffer, LUT parallel, GPU-Kette** — unten
 
 ---
 
@@ -2230,3 +2232,150 @@ Werkzeugaufrufe bündeln. Modellrechnung: zehn Sitzungen à 165 Turns bei
 Drittel. Nachgewiesen ist das erst, wenn dieselbe Referenzaufgabe
 vorher und nachher gemessen wurde; die Abnahme steht in
 `docs/ARBEITSWEISE.md`.
+
+---
+
+## ADR-0083: Dekodieren 4- bis 6-mal schneller, Zielkante nach sichtbarer Bildgröße
+
+**Status:** entschieden.
+
+**Anlass.** Auftrag: „alles muss schneller werden". Die Spur aus
+ADR-0080 (GPU-Rückfall bei 4096) war ausgeschlossen; der nächste Posten
+war die Dekodierung beim ersten Zugriff auf eine Kante.
+
+**Messung vorher** (`decode_linear`, Release, gleiche 7-MP-JPEG, ohne
+Last): 1280 → 234–254 ms, 2560 → 568–595 ms, 4096 → 336–346 ms.
+Zerlegung: `image`s Lanczos3 auf einem Kern ohne SIMD (531 ms auf 1280,
+1.369 ms auf 2560 unter Last) und die Gamma-Umkehrung per `powf` je
+Kanalwert (722 ms für 20 Mio. Werte) waren die beiden großen Posten;
+Öffnen 74 ms, `to_rgb16` 17 ms.
+
+**Entscheidung.**
+
+1. **Skalierung über `fast_image_resize`** (MIT/Apache-2.0, SIMD,
+   `rayon`). Neues Modul `apx-raw/src/resize.rs`; gleicher Filter
+   (Lanczos3), gleiche Zielmaße wie `image::DynamicImage::resize`. Bei
+   einem Fehler der Bibliothek fällt jede Funktion auf `image` zurück.
+   Betrifft JPEG-Fallback, RAW-Linearpfad und 16-Bit-Pfad.
+2. **Gamma-Umkehrung per Tabelle** (`srgb_u16_to_linear`): alle 65.536
+   Eingaben einmal pro Prozess, bitgleich zu `powf`.
+3. **Zielkante = sichtbare lange Bildkante** (`computeTargetEdge`).
+   Bisher stets die lange Container-Kante; ein Hochformat im
+   Querformat-Fenster wurde in einem Vielfachen der sichtbaren Pixel
+   dekodiert, gerendert und übertragen (Beispiel 1980×3520 in 1600×1000
+   bei dpr 1,5: 1500 statt 2400). Dafür trägt `PhotoDto` jetzt
+   `orientation`. Bei manuellem Zoom, Freistellung, Drehung,
+   Leinwanderweiterung oder inhaltsbasierter Skalierung bleibt die alte
+   Formel — nichts wird unschärfer.
+
+**Messung nachher** (gleiche Bedingungen): 1280 → 55–58 ms,
+2560 → 88–92 ms, 4096 → 104–108 ms.
+
+**Gegenkontrolle.** Vorher-Werte mit per `git stash` entfernten
+Änderungen gemessen, nicht geschätzt. `u16_table_matches_powf_bit_for_bit`
+vergleicht alle 65.536 Werte über `to_bits()`.
+`result_close_to_image_crate_lanczos3`: größte Abweichung 6 (an harten
+255→0-Sprüngen des Testmusters), Mittel < 0,5. Die
+`computeTargetEdge`-Tests liefern mit der alten Formel 2400 statt 1500
+und schlagen damit ohne die Änderung fehl.
+
+**Nicht geprüft.** Ende-zu-Ende im WebView2 (Transportanteil über das
+Custom Protocol); RAW-Dateien (im Katalog des Nutzers nur JPEG, alle
+Orientierung 1); Bildeindruck mit bloßem Auge.
+
+**Nachtrag (Transport).** Über das DevTools-Protokoll gemessen: der
+Body von `apx://develop` braucht rund 40 ms; der Transport ist kein
+Engpass. Die Kopie beim Body bleibt deshalb unangetastet.
+
+## ADR-0084: Renderpfad — vorbelegte Puffer, LUT parallel, GPU-Kette
+
+**Status:** entschieden.
+
+**Anlass.** Auftrag: „alles muss schneller werden". Nach ADR-0083 war
+das Rendern der größte Posten. Gemessen wurde mit der EDL aus der App:
+Kalibrierung, Objektivprofil, Color Grading, LUT „Kühl“ und eine Maske
+mit Kurven. Release-Build, 7-MP-JPEG.
+
+**Messung vorher** (Gesamtrender `render_rgba8`, Kante 1280 / 2560 /
+4096): 178 / 669 / 1.314 ms. Die Zeit verteilte sich so:
+
+- Masken ~350 ms
+- LUT ~320 ms (einkernig)
+- Farbkonvertierung ~93 ms
+- Jede GPU-Stufe 90–130 ms. Davon war der größte Teil Hochladen und
+  Zurücklesen des ganzen Bildes, nicht Rechnen. Die GPU war damit
+  nicht schneller als die CPU.
+
+**Entscheidung.**
+
+1. **Vorbelegter Puffer statt `flat_map_iter().collect()`.** Das
+   Sammeln über rayon war rund zehnmal langsamer als das Schreiben in
+   einen fertigen Puffer. Neues Modul `apx-pipeline/src/par.rs` mit
+   `map_groups` und `map_indices`. Umgestellt wurden:
+   - die Farbkonvertierung
+   - Kalibrierung, Color Grading und HSL (CPU-Pfad)
+   - basic_fused (CPU-Pfad)
+   - Kurven (RGBA8 und linear)
+   - das Mischen der Masken
+2. **LUT parallel** über `par_chunks_exact_mut`, in place.
+3. **Neutrale Masken überspringen.** Gilt bei Modus Normal, neutralen
+   Anpassungen und Aufnahme-Weißabgleich 1/1/1. Rechnerisch
+   `base·(1−a)+base·a = base`; gerechnet weicht es um 1–2 ULP ab. Die
+   Maske braucht danach keine Vorab-Kopie mehr.
+4. **GPU-Kette.** `Workspace::run_chain` lädt das Bild einmal hoch.
+   Je Stufe kopiert es das Ergebnis auf der Karte in den Eingabepuffer
+   und liest am Ende einmal zurück. Jede Stufe bekommt ein eigenes
+   `submit`, weil sich alle den Parameterpuffer teilen. `render_rgba8`
+   sammelt Kalibrierung bis Effekte als `ChainStage` (GPU-Glied plus
+   CPU-Ersatz). Aufeinanderfolgende GPU-Glieder laufen als ein
+   Abschnitt. Kalibrierung mit DCP-Profil hat kein GPU-Glied und
+   trennt die Abschnitte.
+
+   Der Rückfall (ADR-0012) greift jetzt je Abschnitt statt je Stufe:
+   Scheitert die Kette, rechnet die CPU den ganzen Abschnitt.
+   `run_compute_f32` bleibt erhalten und ist intern eine Kette mit
+   einem Glied. Damit ist die in ADR-0075 offene Zeile „GPU-resident“
+   für diesen Abschnitt umgesetzt.
+
+**Messung nachher** (gleiche Bedingungen):
+
+| Kante | vorher | nachher, CPU | nachher, GPU |
+| --- | --- | --- | --- |
+| 1280 | 178 ms | ~98 ms | 76 ms |
+| 2560 | 669 ms | ~370 ms | 290–295 ms |
+| 4096 | 1.314 ms | 724–788 ms | 474–545 ms |
+
+Einzelposten bei 4096:
+
+| Posten | vorher | nachher |
+| --- | --- | --- |
+| Masken | ~350 ms | ~135 ms |
+| LUT | ~320 ms | ~60 ms |
+| Farbkonvertierung | ~93 ms | ~63 ms |
+
+**Gegenkontrolle.**
+
+- **Prüfsummen bitgleich.** Sechs Prüfsummen vor dem Umbau und nach
+  jedem Schritt verglichen, alle bitgleich: Render CPU, Render GPU,
+  Farbkonvertierung, Masken, LUT, Kurven RGBA8. Render GPU weicht von
+  Render CPU ab; die GPU lief also wirklich.
+- **A/B-Messung der Kette.** Das alte `develop.rs` mit Aufrufen je
+  Stufe wurde zurückgesetzt und im selben Build gemessen: GPU
+  711–728 ms bei 4096, mit Kette 474–545 ms.
+- **Tests.**
+  - `neutral_normal_mask_returns_input_bit_identical` schlägt ohne den
+    Skip fehl (1–2 ULP).
+  - `map_groups_matches_flat_map_iter` ist ein Äquivalenztest, kein
+    Fehlernachweis.
+
+**Befund, nicht behoben.** `masks::apply_mask_adjustments` rechnet
+`white_balance::compute_gains(as_shot_wb_coeffs, …)` und
+`basic_fused::apply_cpu` erneut auf ein Bild, auf das der
+Aufnahme-Weißabgleich schon angewendet ist. Bei RAW mit Koeffizienten
+≠ 1 färbt damit selbst eine neutrale Maske ihren Bereich um. Das ist
+eine Frage des Bildergebnisses, keine Tempofrage, und bleibt offen
+(PLAN Phase 44).
+
+**Nicht geprüft.** Ende-zu-Ende in der App, RAW-Dateien, der
+Bildeindruck mit bloßem Auge und der GPU-Rückfall der Kette unter
+echtem Treiberfehler (nur der Codepfad).

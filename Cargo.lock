@@ -378,6 +378,7 @@ version = "0.1.0"
 dependencies = [
  "approx",
  "apx-core",
+ "fast_image_resize",
  "image 0.25.10",
  "kamadak-exif",
  "rawler",
@@ -2175,6 +2176,21 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
+name = "fast_image_resize"
+version = "6.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9c50201dc184ba6553da1695aac20a042efffbe2d84542cee31917c86c3ab1e"
+dependencies = [
+ "bytemuck",
+ "cfg-if",
+ "document-features",
+ "image 0.25.10",
+ "num-traits",
+ "rayon",
+ "thiserror 2.0.20",
+]
 
 [[package]]
 name = "fastrand"

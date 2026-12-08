@@ -19,8 +19,9 @@
 //!
 //! Dieses Modul setzt die mittlere Zeile um. Die untere verlangt, dass
 //! die Zwischenergebnisse zwischen den Stufen gar nicht erst zur CPU
-//! zurückwandern — das ist ein Umbau des Renderpfads und steht noch aus
-//! (ADR-0075, „Was offen bleibt").
+//! zurückwandern. Für Kalibrierung bis Effekte leistet das
+//! [`Workspace::run_chain`]: einmal hochladen, einmal zurücklesen
+//! (ADR-0084).
 //!
 //! **Warum ein Mutex und keine Puffer je Aufruf.** Ein gemeinsamer
 //! Arbeitsbereich heisst, dass zwei gleichzeitige Renderläufe sich
@@ -135,26 +136,28 @@ impl Workspace {
         input: &[f32],
         workgroup_size: u32,
     ) -> Result<Vec<f32>> {
-        let bytes = std::mem::size_of_val(input) as u64;
-        let limit = u64::from(device.limits().max_storage_buffer_binding_size);
-        // Vorher prüfen statt in einen Validierungsfehler zu laufen: so
-        // bekommt der Aufrufer einen Satz, mit dem sich etwas anfangen
-        // lässt, und fällt sauber auf die CPU zurück (ADR-0074).
-        if bytes > limit {
-            return Err(PipelineError::GpuExecution {
-                stage: stage_name,
-                message: format!(
-                    "Bild braucht {} MiB je Puffer, die Grafikkarte erlaubt {} MiB",
-                    bytes / (1024 * 1024),
-                    limit / (1024 * 1024)
-                ),
-            });
-        }
+        self.run_chain(
+            device,
+            queue,
+            &[ChainStep {
+                stage_name,
+                shader_source,
+                entry_point,
+                params_bytes,
+                workgroup_size,
+            }],
+            input,
+        )
+    }
 
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        self.ensure_buffers(device, bytes, params_bytes.len() as u64);
-
-        // Ab hier steht fest, dass `self.buffers` belegt ist.
+    /// Baut die Pipeline einer Stufe und ihre Bind-Group, falls nötig.
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        stage_name: &'static str,
+        shader_source: &str,
+        entry_point: &str,
+    ) -> Result<()> {
         let Some(buffers) = self.buffers.as_ref() else {
             return Err(PipelineError::GpuUnavailable {
                 message: "Arbeitspuffer konnten nicht angelegt werden".to_string(),
@@ -219,38 +222,112 @@ impl Workspace {
             });
             cached.bind_group = Some((buffers.generation, bind_group));
         }
-        let Some((_, bind_group)) = cached.bind_group.as_ref() else {
-            return Err(PipelineError::GpuUnavailable {
-                message: "Bind-Group konnte nicht gebaut werden".to_string(),
+        Ok(())
+    }
+
+    /// Führt mehrere Stufen nacheinander aus, ohne dass das Bild
+    /// zwischendurch zur CPU zurückwandert (ADR-0084): einmal hochladen,
+    /// je Stufe das Ergebnis auf der Karte in den Eingabepuffer kopieren,
+    /// am Ende einmal zurücklesen.
+    ///
+    /// Jede Stufe bekommt ein eigenes `submit`, weil sich alle Stufen den
+    /// einen Parameterpuffer teilen: ein `write_buffer` greift erst mit dem
+    /// nächsten `submit`, und ohne Trennung sähe jede Stufe die Parameter
+    /// der letzten.
+    pub(crate) fn run_chain(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        steps: &[ChainStep<'_>],
+        input: &[f32],
+    ) -> Result<Vec<f32>> {
+        let Some(first) = steps.first() else {
+            return Ok(input.to_vec());
+        };
+        let bytes = std::mem::size_of_val(input) as u64;
+        let limit = u64::from(device.limits().max_storage_buffer_binding_size);
+        // Vorher prüfen statt in einen Validierungsfehler zu laufen: so
+        // bekommt der Aufrufer einen Satz, mit dem sich etwas anfangen
+        // lässt, und fällt sauber auf die CPU zurück (ADR-0074).
+        if bytes > limit {
+            return Err(PipelineError::GpuExecution {
+                stage: first.stage_name,
+                message: format!(
+                    "Bild braucht {} MiB je Puffer, die Grafikkarte erlaubt {} MiB",
+                    bytes / (1024 * 1024),
+                    limit / (1024 * 1024)
+                ),
             });
+        }
+
+        let params_bytes = steps
+            .iter()
+            .map(|s| s.params_bytes.len() as u64)
+            .max()
+            .unwrap_or(0);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.ensure_buffers(device, bytes, params_bytes);
+        let prepared = steps.iter().try_for_each(|step| {
+            self.prepare(
+                device,
+                step.stage_name,
+                step.shader_source,
+                step.entry_point,
+            )
+        });
+        let Some(buffers) = self.buffers.as_ref().filter(|_| prepared.is_ok()) else {
+            // Den geöffneten Fehlerbereich wieder schliessen, sonst
+            // schluckt er Fehler späterer Läufe.
+            let _ = pollster::block_on(device.pop_error_scope());
+            return Err(prepared.err().unwrap_or(PipelineError::GpuUnavailable {
+                message: "Arbeitspuffer konnten nicht angelegt werden".to_string(),
+            }));
         };
 
         queue.write_buffer(&buffers.input, 0, bytemuck::cast_slice(input));
-        queue.write_buffer(&buffers.params, 0, params_bytes);
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("apx-pipeline-stage-encoder"),
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("apx-pipeline-stage-pass"),
-                timestamp_writes: None,
+        for (index, step) in steps.iter().enumerate() {
+            let Some((pipeline, Some((_, bind_group)))) = self
+                .pipelines
+                .get(step.stage_name)
+                .map(|c| (&c.pipeline, c.bind_group.as_ref()))
+            else {
+                let _ = pollster::block_on(device.pop_error_scope());
+                return Err(PipelineError::GpuUnavailable {
+                    message: "Bind-Group konnte nicht gebaut werden".to_string(),
+                });
+            };
+            queue.write_buffer(&buffers.params, 0, step.params_bytes);
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("apx-pipeline-stage-encoder"),
             });
-            pass.set_pipeline(&cached.pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
-            let (groups_x, groups_y) = super::dispatch::workgroup_grid(
-                input.len() as u32,
-                workgroup_size,
-                device.limits().max_compute_workgroups_per_dimension,
-            );
-            pass.dispatch_workgroups(groups_x, groups_y, 1);
+            if index > 0 {
+                encoder.copy_buffer_to_buffer(&buffers.output, 0, &buffers.input, 0, bytes);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("apx-pipeline-stage-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bind_group, &[]);
+                let (groups_x, groups_y) = super::dispatch::workgroup_grid(
+                    input.len() as u32,
+                    step.workgroup_size,
+                    device.limits().max_compute_workgroups_per_dimension,
+                );
+                pass.dispatch_workgroups(groups_x, groups_y, 1);
+            }
+            if index + 1 == steps.len() {
+                encoder.copy_buffer_to_buffer(&buffers.output, 0, &buffers.staging, 0, bytes);
+            }
+            queue.submit(Some(encoder.finish()));
         }
-        encoder.copy_buffer_to_buffer(&buffers.output, 0, &buffers.staging, 0, bytes);
-        queue.submit(Some(encoder.finish()));
 
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             return Err(PipelineError::GpuExecution {
-                stage: stage_name,
+                stage: first.stage_name,
                 message: error.to_string(),
             });
         }
@@ -281,6 +358,15 @@ impl Workspace {
 
         Ok(result)
     }
+}
+
+/// Eine Stufe einer GPU-Kette, siehe [`Workspace::run_chain`].
+pub(crate) struct ChainStep<'a> {
+    pub(crate) stage_name: &'static str,
+    pub(crate) shader_source: &'a str,
+    pub(crate) entry_point: &'a str,
+    pub(crate) params_bytes: &'a [u8],
+    pub(crate) workgroup_size: u32,
 }
 
 #[cfg(test)]

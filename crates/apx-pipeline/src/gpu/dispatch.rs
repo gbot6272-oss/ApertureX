@@ -110,6 +110,53 @@ pub fn run_compute_f32<Params: Pod>(
     )
 }
 
+/// Eine vorbereitete Stufe für [`run_chain_f32`]: Shader plus fertig
+/// serialisierte Parameter. Einstiegspunkt `main`, Arbeitsgruppe 64 —
+/// wie bei allen Stufen, die hier verkettet werden.
+pub struct GpuStep {
+    stage_name: &'static str,
+    shader_source: &'static str,
+    params: Vec<u8>,
+}
+
+impl GpuStep {
+    pub fn new<Params: Pod>(
+        stage_name: &'static str,
+        shader_source: &'static str,
+        params: Params,
+    ) -> Self {
+        Self {
+            stage_name,
+            shader_source,
+            params: bytemuck::bytes_of(&params).to_vec(),
+        }
+    }
+}
+
+/// Führt mehrere Stufen hintereinander auf der Grafikkarte aus; das Bild
+/// wird einmal hoch- und einmal zurückgeladen statt einmal je Stufe
+/// (ADR-0084). Ergebnis ist bitgleich zur Einzelausführung: dieselben
+/// Shader auf denselben `f32`-Daten.
+pub fn run_chain_f32(ctx: &GpuContext, steps: &[&GpuStep], input: &[f32]) -> Result<Vec<f32>> {
+    let chain: Vec<super::workspace::ChainStep<'_>> = steps
+        .iter()
+        .map(|step| super::workspace::ChainStep {
+            stage_name: step.stage_name,
+            shader_source: step.shader_source,
+            entry_point: "main",
+            params_bytes: &step.params,
+            workgroup_size: 64,
+        })
+        .collect();
+    let mut workspace = ctx
+        .workspace
+        .lock()
+        .map_err(|_| PipelineError::GpuUnavailable {
+            message: "GPU-Arbeitsbereich ist nicht mehr benutzbar (vergifteter Mutex)".to_string(),
+        })?;
+    workspace.run_chain(&ctx.device, &ctx.queue, &chain, input)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

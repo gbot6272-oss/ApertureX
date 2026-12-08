@@ -25,8 +25,6 @@
 //! die RGB-Verbundkurve identisch auf alle drei Kanäle, zuletzt die
 //! individuellen R-/G-/B-Kurven auf ihren jeweils eigenen Kanal.
 
-use rayon::prelude::*;
-
 use crate::edl::v2::{CurveChannel, CurvePoint, CurvesAdjustment};
 
 const LUT_SIZE: usize = 256;
@@ -217,31 +215,28 @@ pub fn apply_rgba8(pixels: &[u8], curves: &CurvesAdjustment) -> Vec<u8> {
     let green_lut = build_lut(&curves.green);
     let blue_lut = build_lut(&curves.blue);
 
-    pixels
-        .par_chunks_exact(4)
-        .flat_map_iter(|rgba| {
-            let r0 = rgba[0] as f32 / 255.0;
-            let g0 = rgba[1] as f32 / 255.0;
-            let b0 = rgba[2] as f32 / 255.0;
+    crate::par::map_groups::<_, _, 4, 4>(pixels, |rgba| {
+        let r0 = rgba[0] as f32 / 255.0;
+        let g0 = rgba[1] as f32 / 255.0;
+        let b0 = rgba[2] as f32 / 255.0;
 
-            let luminance = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
-            let delta = sample_lut(&luminance_lut, luminance) - luminance;
+        let luminance = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
+        let delta = sample_lut(&luminance_lut, luminance) - luminance;
 
-            let r1 = (r0 + delta).clamp(0.0, 1.0);
-            let g1 = (g0 + delta).clamp(0.0, 1.0);
-            let b1 = (b0 + delta).clamp(0.0, 1.0);
+        let r1 = (r0 + delta).clamp(0.0, 1.0);
+        let g1 = (g0 + delta).clamp(0.0, 1.0);
+        let b1 = (b0 + delta).clamp(0.0, 1.0);
 
-            let r2 = sample_lut(&rgb_lut, r1);
-            let g2 = sample_lut(&rgb_lut, g1);
-            let b2 = sample_lut(&rgb_lut, b1);
+        let r2 = sample_lut(&rgb_lut, r1);
+        let g2 = sample_lut(&rgb_lut, g1);
+        let b2 = sample_lut(&rgb_lut, b1);
 
-            let r3 = sample_lut(&red_lut, r2);
-            let g3 = sample_lut(&green_lut, g2);
-            let b3 = sample_lut(&blue_lut, b2);
+        let r3 = sample_lut(&red_lut, r2);
+        let g3 = sample_lut(&green_lut, g2);
+        let b3 = sample_lut(&blue_lut, b2);
 
-            [to_u8(r3), to_u8(g3), to_u8(b3), rgba[3]]
-        })
-        .collect()
+        [to_u8(r3), to_u8(g3), to_u8(b3), rgba[3]]
+    })
 }
 
 /// Wendet dieselben fünf Kurven wie [`apply_rgba8`] an, aber auf einen
@@ -261,31 +256,28 @@ pub fn apply_linear_rgb(pixels: &[f32], curves: &CurvesAdjustment) -> Vec<f32> {
     let green_lut = build_lut(&curves.green);
     let blue_lut = build_lut(&curves.blue);
 
-    pixels
-        .par_chunks_exact(3)
-        .flat_map_iter(|rgb| {
-            let r0 = rgb[0];
-            let g0 = rgb[1];
-            let b0 = rgb[2];
+    crate::par::map_groups::<_, _, 3, 3>(pixels, |rgb| {
+        let r0 = rgb[0];
+        let g0 = rgb[1];
+        let b0 = rgb[2];
 
-            let luminance = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
-            let delta = sample_lut(&luminance_lut, luminance) - luminance;
+        let luminance = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
+        let delta = sample_lut(&luminance_lut, luminance) - luminance;
 
-            let r1 = (r0 + delta).max(0.0);
-            let g1 = (g0 + delta).max(0.0);
-            let b1 = (b0 + delta).max(0.0);
+        let r1 = (r0 + delta).max(0.0);
+        let g1 = (g0 + delta).max(0.0);
+        let b1 = (b0 + delta).max(0.0);
 
-            let r2 = sample_lut(&rgb_lut, r1);
-            let g2 = sample_lut(&rgb_lut, g1);
-            let b2 = sample_lut(&rgb_lut, b1);
+        let r2 = sample_lut(&rgb_lut, r1);
+        let g2 = sample_lut(&rgb_lut, g1);
+        let b2 = sample_lut(&rgb_lut, b1);
 
-            [
-                sample_lut(&red_lut, r2),
-                sample_lut(&green_lut, g2),
-                sample_lut(&blue_lut, b2),
-            ]
-        })
-        .collect()
+        [
+            sample_lut(&red_lut, r2),
+            sample_lut(&green_lut, g2),
+            sample_lut(&blue_lut, b2),
+        ]
+    })
 }
 
 #[cfg(test)]

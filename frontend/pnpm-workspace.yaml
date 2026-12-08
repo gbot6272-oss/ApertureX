@@ -12,5 +12,12 @@
 # trotzdem ab. Für dieses Repository hiess das: ein frisches
 # `pnpm install --frozen-lockfile` scheiterte, auf jedem Rechner und in
 # der CI gleichermassen, obwohl die Absicht korrekt hinterlegt war.
+#
+# pnpm 11 liest stattdessen `allowBuilds` und trägt bei einem
+# ungeklärten Paket nur einen Platzhalter ein („set this to true or
+# false"), mit dem die Installation weiter abbricht. Beide Schlüssel
+# bleiben, damit pnpm 10 und 11 gleichermassen funktionieren.
 onlyBuiltDependencies:
   - esbuild
+allowBuilds:
+  esbuild: true

@@ -61,11 +61,24 @@ pub fn apply_all(
     masks: &[Mask],
     groups: &[MaskGroup],
 ) -> Vec<f32> {
-    let mut current = pixels.to_vec();
+    // Erst die erste sichtbare Maske erzeugt einen neuen Puffer — keine
+    // Vorab-Kopie des ganzen Bildes.
+    let mut current: Option<Vec<f32>> = None;
+    let unit_wb = as_shot_wb_coeffs[..3] == [1.0, 1.0, 1.0];
+    let neutral = MaskAdjustments::neutral();
     for mask in visible_masks(masks, groups) {
-        current = apply_one(&current, width, height, as_shot_wb_coeffs, mask);
+        // Neutrale Anpassungen im Modus Normal ergeben base·(1−a)+base·a =
+        // base — die Maske wirkt nicht, kostete aber Alpha + Anpassungen
+        // (~135 ms bei 7 MP). Nur bei Einheits-Weißabgleich: sonst wendet
+        // `apply_mask_adjustments` die Aufnahme-Koeffizienten erneut an
+        // (siehe `DECISIONS.md` ADR-0084).
+        if unit_wb && mask.blend_mode == BlendMode::Normal && mask.adjustments == neutral {
+            continue;
+        }
+        let source = current.as_deref().unwrap_or(pixels);
+        current = Some(apply_one(source, width, height, as_shot_wb_coeffs, mask));
     }
-    current
+    current.unwrap_or_else(|| pixels.to_vec())
 }
 
 fn apply_one(
@@ -78,17 +91,19 @@ fn apply_one(
     let alpha = compose_mask_alpha(mask, pixels, width, height);
     let adjusted =
         apply_mask_adjustments(pixels, width, height, as_shot_wb_coeffs, &mask.adjustments);
-    pixels
-        .par_chunks_exact(3)
-        .zip(adjusted.par_chunks_exact(3))
-        .zip(alpha.par_iter())
-        .flat_map_iter(|((base, adjusted), &a)| {
-            let base = [base[0], base[1], base[2]];
-            let adjusted = [adjusted[0], adjusted[1], adjusted[2]];
-            let blended = blend_pixel(base, adjusted, mask.blend_mode);
-            (0..3).map(move |channel| base[channel] * (1.0 - a) + blended[channel] * a)
-        })
-        .collect()
+    let count = (pixels.len() / 3).min(adjusted.len() / 3).min(alpha.len());
+    crate::par::map_indices::<_, 3>(count, |i| {
+        let p = i * 3;
+        let base = [pixels[p], pixels[p + 1], pixels[p + 2]];
+        let adjusted = [adjusted[p], adjusted[p + 1], adjusted[p + 2]];
+        let blended = blend_pixel(base, adjusted, mask.blend_mode);
+        let a = alpha[i];
+        [
+            base[0] * (1.0 - a) + blended[0] * a,
+            base[1] * (1.0 - a) + blended[1] * a,
+            base[2] * (1.0 - a) + blended[2] * a,
+        ]
+    })
 }
 
 /// Verrechnet den unveränderten (`base`) mit dem maskiert-bearbeiteten
@@ -740,6 +755,23 @@ mod tests {
         for (a, b) in via_mask.iter().zip(via_global.iter()) {
             assert!((a - b).abs() < 1e-5, "erwartet {b}, war {a}");
         }
+    }
+
+    #[test]
+    fn neutral_normal_mask_returns_input_bit_identical() {
+        let pixels = sample_pixels();
+        let mut mask = full_coverage_mask(MaskAdjustments::neutral());
+        mask.opacity = 60.0;
+        let out = apply_all(
+            &pixels,
+            2,
+            2,
+            [1.0, 1.0, 1.0, 1.0],
+            std::slice::from_ref(&mask),
+            &[],
+        );
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&out), bits(&pixels));
     }
 
     #[test]

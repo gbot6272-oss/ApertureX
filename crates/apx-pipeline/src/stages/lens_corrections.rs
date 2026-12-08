@@ -317,8 +317,21 @@ pub fn apply_gpu(
     height: u32,
     adjustment: &LensCorrectionAdjustment,
 ) -> Result<Vec<f32>> {
-    let params = LensCorrectionParams::new(width, height, adjustment);
-    dispatch::run_compute_f32(ctx, "lens_corrections", SHADER, "main", params, pixels, 64)
+    dispatch::run_chain_f32(ctx, &[&gpu_step(width, height, adjustment)], pixels)
+}
+
+/// Diese Stufe als Glied einer GPU-Kette (siehe `develop.rs`,
+/// ADR-0084): dieselben Parameter wie [`apply_gpu`], ohne Ausführung.
+pub fn gpu_step(
+    width: u32,
+    height: u32,
+    adjustment: &LensCorrectionAdjustment,
+) -> dispatch::GpuStep {
+    dispatch::GpuStep::new(
+        "lens_corrections",
+        SHADER,
+        LensCorrectionParams::new(width, height, adjustment),
+    )
 }
 
 #[cfg(test)]

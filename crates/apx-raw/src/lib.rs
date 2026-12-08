@@ -23,6 +23,7 @@ mod metadata;
 mod orientation;
 mod pipeline;
 mod preview;
+mod resize;
 
 pub use format::is_supported_extension;
 pub use metadata::{read_metadata, RawMetadata};

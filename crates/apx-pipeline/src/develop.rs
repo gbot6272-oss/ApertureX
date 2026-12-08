@@ -17,6 +17,7 @@ use crate::edl::{
     EffectsAdjustment, FrameAdjustment, GeometryAdjustment, HslAdjustment, Treatment,
 };
 use crate::error::Result;
+use crate::gpu::dispatch::{self, GpuStep};
 use crate::gpu::GpuContext;
 use crate::stages::{
     basic_fused, bw_mixer, calibration, color_grading, composite, creative, curves, details,
@@ -110,204 +111,89 @@ pub fn render_rgba8(
         })
     };
 
-    let calibrated: Cow<[f32]> = if !stages.calibration
-        || edl.calibration == CalibrationAdjustment::NEUTRAL
-    {
-        // Kein zusätzlicher Durchlauf, wenn die Stufe deaktiviert ist
-        // oder Kalibrierung neutral steht (Regelfall).
-        Cow::Borrowed(&repaired)
-    } else {
-        Cow::Owned(match ctx {
-            Some(ctx) => match calibration::apply_gpu(ctx, &repaired, &edl.calibration) {
-                Ok(pixels) => pixels,
-                Err(err) => {
-                    tracing::warn!(error = %err, "GPU-Rendering (Kalibrierung) fehlgeschlagen, nutze CPU-Fallback");
-                    calibration::apply_cpu(&repaired, &edl.calibration)
-                }
-            },
-            None => calibration::apply_cpu(&repaired, &edl.calibration),
-        })
-    };
-
-    let tonal = if !stages.basic {
-        // Node-Editor: Stufe deaktiviert — reicht das kalibrierte Bild
-        // unverändert durch, auch der Weißabgleich-Gain wird dann nicht
-        // angewendet (ehrlich „diese Stufe komplett übersprungen", nicht
-        // nur „Regler neutral").
-        calibrated.into_owned()
-    } else {
-        match ctx {
-            Some(ctx) => match basic_fused::apply_gpu(ctx, &calibrated, wb_gains, basic) {
-                Ok(pixels) => pixels,
-                Err(err) => {
-                    tracing::warn!(error = %err, "GPU-Rendering fehlgeschlagen, nutze CPU-Fallback");
-                    basic_fused::apply_cpu(&calibrated, wb_gains, basic)
-                }
-            },
-            None => basic_fused::apply_cpu(&calibrated, wb_gains, basic),
-        }
-    };
-
-    let textured = if !stages.local_contrast || (basic.texture == 0.0 && basic.clarity == 0.0) {
-        // Kein zusätzlicher Durchlauf, wenn die Stufe deaktiviert ist
-        // oder beide Regler neutral stehen (Regelfall) — spart den vollen
-        // Nachbarschafts-Dispatch.
-        tonal
-    } else {
-        match ctx {
-            Some(ctx) => match local_contrast::apply_gpu(
-                ctx,
-                &tonal,
-                linear.width,
-                linear.height,
+    // Kalibrierung bis Effekte: jede Stufe als GPU-Glied plus CPU-Ersatz.
+    // Aufeinanderfolgende GPU-Glieder laufen als EINE Kette — das Bild
+    // wandert nicht nach jeder Stufe zur CPU zurück (ADR-0084). Die
+    // Bedingungen, unter denen eine Stufe übersprungen wird, sind
+    // dieselben wie vorher je Stufe.
+    let width = linear.width;
+    let height = linear.height;
+    let mut chain: Vec<ChainStage<'_>> = Vec::new();
+    // Kalibrierung: übersprungen, wenn deaktiviert oder neutral (Regelfall).
+    if stages.calibration && edl.calibration != CalibrationAdjustment::NEUTRAL {
+        chain.push(ChainStage {
+            gpu: calibration::gpu_step(&edl.calibration),
+            cpu: Box::new(|p| calibration::apply_cpu(p, &edl.calibration)),
+        });
+    }
+    // Grundeinstellungen: deaktiviert heisst „komplett übersprungen",
+    // auch der Weißabgleich-Gain (Node-Editor), nicht nur „neutral".
+    if stages.basic {
+        chain.push(ChainStage {
+            gpu: Some(basic_fused::gpu_step(wb_gains, basic)),
+            cpu: Box::new(move |p| basic_fused::apply_cpu(p, wb_gains, basic)),
+        });
+    }
+    // Textur/Klarheit: übersprungen, wenn beide Regler neutral stehen —
+    // spart den vollen Nachbarschafts-Dispatch.
+    if stages.local_contrast && (basic.texture != 0.0 || basic.clarity != 0.0) {
+        chain.push(ChainStage {
+            gpu: Some(local_contrast::gpu_step(
+                width,
+                height,
                 basic.texture,
                 basic.clarity,
-            ) {
-                Ok(pixels) => pixels,
-                Err(err) => {
-                    tracing::warn!(error = %err, "GPU-Rendering (Textur/Klarheit) fehlgeschlagen, nutze CPU-Fallback");
-                    local_contrast::apply_cpu(
-                        &tonal,
-                        linear.width,
-                        linear.height,
-                        basic.texture,
-                        basic.clarity,
-                    )
-                }
-            },
-            None => local_contrast::apply_cpu(
-                &tonal,
-                linear.width,
-                linear.height,
-                basic.texture,
-                basic.clarity,
-            ),
-        }
-    };
-
-    let detailed = if !stages.details || edl.details == DetailsAdjustment::NEUTRAL {
-        // Kein zusätzlicher Durchlauf, wenn die Stufe deaktiviert ist
-        // oder Details (Schärfung + Rauschreduzierung) neutral steht
-        // (Regelfall).
-        textured
-    } else {
-        match ctx {
-            Some(ctx) => {
-                match details::apply_gpu(ctx, &textured, linear.width, linear.height, &edl.details)
-                {
-                    Ok(pixels) => pixels,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "GPU-Rendering (Details) fehlgeschlagen, nutze CPU-Fallback");
-                        details::apply_cpu(&textured, linear.width, linear.height, &edl.details)
-                    }
-                }
-            }
-            None => details::apply_cpu(&textured, linear.width, linear.height, &edl.details),
-        }
-    };
-
-    let hsl_shifted = if !stages.hsl_color_mixer
-        || (edl.hsl == HslAdjustment::NEUTRAL && edl.color_mixer.regions.is_empty())
+            )),
+            cpu: Box::new(move |p| {
+                local_contrast::apply_cpu(p, width, height, basic.texture, basic.clarity)
+            }),
+        });
+    }
+    if stages.details && edl.details != DetailsAdjustment::NEUTRAL {
+        chain.push(ChainStage {
+            gpu: Some(details::gpu_step(width, height, &edl.details)),
+            cpu: Box::new(move |p| details::apply_cpu(p, width, height, &edl.details)),
+        });
+    }
+    if stages.hsl_color_mixer
+        && (edl.hsl != HslAdjustment::NEUTRAL || !edl.color_mixer.regions.is_empty())
     {
-        // Kein zusätzlicher Durchlauf, wenn die Stufe deaktiviert ist
-        // oder weder HSL noch Farbmischer etwas zu tun haben (Regelfall).
-        detailed
-    } else {
-        match ctx {
-            Some(ctx) => {
-                match hsl_color_mixer::apply_gpu(ctx, &detailed, &edl.hsl, &edl.color_mixer) {
-                    Ok(pixels) => pixels,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "GPU-Rendering (HSL/Farbmischer) fehlgeschlagen, nutze CPU-Fallback");
-                        hsl_color_mixer::apply_cpu(&detailed, &edl.hsl, &edl.color_mixer)
-                    }
-                }
-            }
-            None => hsl_color_mixer::apply_cpu(&detailed, &edl.hsl, &edl.color_mixer),
-        }
-    };
-
-    let graded = if !stages.color_grading || edl.color_grading == ColorGradingAdjustment::NEUTRAL {
-        // Kein zusätzlicher Durchlauf, wenn die Stufe deaktiviert ist
-        // oder alle vier Farbräder neutral stehen (Regelfall).
-        hsl_shifted
-    } else {
-        match ctx {
-            Some(ctx) => match color_grading::apply_gpu(ctx, &hsl_shifted, &edl.color_grading) {
-                Ok(pixels) => pixels,
-                Err(err) => {
-                    tracing::warn!(error = %err, "GPU-Rendering (Color Grading) fehlgeschlagen, nutze CPU-Fallback");
-                    color_grading::apply_cpu(&hsl_shifted, &edl.color_grading)
-                }
-            },
-            None => color_grading::apply_cpu(&hsl_shifted, &edl.color_grading),
-        }
-    };
-
-    let lens_corrected = {
-        let params = lens_corrections::LensCorrectionParams::new(
-            linear.width,
-            linear.height,
-            &edl.lens_corrections,
-        );
-        if !stages.lens_corrections || params.is_identity() {
-            // Kein zusätzlicher Durchlauf, wenn die Stufe deaktiviert ist
-            // oder Objektivkorrekturen (nach Auflösung von Profil/Guided-
-            // Linien) keine Wirkung hätten (Regelfall).
-            graded
-        } else {
-            match ctx {
-                Some(ctx) => match lens_corrections::apply_gpu(
-                    ctx,
-                    &graded,
-                    linear.width,
-                    linear.height,
-                    &edl.lens_corrections,
-                ) {
-                    Ok(pixels) => pixels,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "GPU-Rendering (Objektivkorrekturen) fehlgeschlagen, nutze CPU-Fallback");
-                        lens_corrections::apply_cpu(
-                            &graded,
-                            linear.width,
-                            linear.height,
-                            &edl.lens_corrections,
-                        )
-                    }
-                },
-                None => lens_corrections::apply_cpu(
-                    &graded,
-                    linear.width,
-                    linear.height,
-                    &edl.lens_corrections,
-                ),
-            }
-        }
-    };
-
-    let effected = if !stages.effects || edl.effects == EffectsAdjustment::NEUTRAL {
-        // Kein zusätzlicher Durchlauf, wenn die Stufe deaktiviert ist
-        // oder Vignettierung und Körnung beide neutral stehen
-        // (Regelfall).
-        lens_corrected
-    } else {
-        match ctx {
-            Some(ctx) => match effects::apply_gpu(
-                ctx,
-                &lens_corrected,
-                linear.width,
-                linear.height,
-                &edl.effects,
-            ) {
-                Ok(pixels) => pixels,
-                Err(err) => {
-                    tracing::warn!(error = %err, "GPU-Rendering (Effekte) fehlgeschlagen, nutze CPU-Fallback");
-                    effects::apply_cpu(&lens_corrected, linear.width, linear.height, &edl.effects)
-                }
-            },
-            None => effects::apply_cpu(&lens_corrected, linear.width, linear.height, &edl.effects),
-        }
-    };
+        chain.push(ChainStage {
+            gpu: Some(hsl_color_mixer::gpu_step(&edl.hsl, &edl.color_mixer)),
+            cpu: Box::new(|p| hsl_color_mixer::apply_cpu(p, &edl.hsl, &edl.color_mixer)),
+        });
+    }
+    if stages.color_grading && edl.color_grading != ColorGradingAdjustment::NEUTRAL {
+        chain.push(ChainStage {
+            gpu: Some(color_grading::gpu_step(&edl.color_grading)),
+            cpu: Box::new(|p| color_grading::apply_cpu(p, &edl.color_grading)),
+        });
+    }
+    // Objektivkorrekturen: übersprungen, wenn sie nach Auflösung von
+    // Profil/Guided-Linien keine Wirkung hätten.
+    if stages.lens_corrections
+        && !lens_corrections::LensCorrectionParams::new(width, height, &edl.lens_corrections)
+            .is_identity()
+    {
+        chain.push(ChainStage {
+            gpu: Some(lens_corrections::gpu_step(
+                width,
+                height,
+                &edl.lens_corrections,
+            )),
+            cpu: Box::new(move |p| {
+                lens_corrections::apply_cpu(p, width, height, &edl.lens_corrections)
+            }),
+        });
+    }
+    // Effekte: übersprungen, wenn Vignettierung und Körnung neutral stehen.
+    if stages.effects && edl.effects != EffectsAdjustment::NEUTRAL {
+        chain.push(ChainStage {
+            gpu: Some(effects::gpu_step(width, height, &edl.effects)),
+            cpu: Box::new(move |p| effects::apply_cpu(p, width, height, &edl.effects)),
+        });
+    }
+    let effected = run_chain(ctx, repaired, &chain);
 
     // Halation-/Bloom-Simulation (Phase 14 Schritt 4) — bewusst CPU-only,
     // unabhängig vom GPU-/CPU-Dispatch oben (siehe `stages::effects`s
@@ -498,6 +384,52 @@ pub fn render_rgba8(
         height,
         pixels,
     })
+}
+
+/// CPU-Ersatz einer Kettenstufe: Eingabe rein, neues Bild raus.
+type CpuStage<'a> = Box<dyn Fn(&[f32]) -> Vec<f32> + 'a>;
+
+/// Eine Stufe der GPU-Kette in [`render_rgba8`]: das GPU-Glied (`None`,
+/// wenn diese Einstellung nur auf der CPU geht, z. B. Kalibrierung mit
+/// DCP-Profil) und der CPU-Ersatz.
+struct ChainStage<'a> {
+    gpu: Option<GpuStep>,
+    cpu: CpuStage<'a>,
+}
+
+/// Führt `chain` aus. Jeder zusammenhängende Abschnitt GPU-fähiger
+/// Stufen geht in einem Stück auf die Grafikkarte (ADR-0084). Scheitert
+/// ein Abschnitt, rechnet die CPU genau diesen Abschnitt — derselbe
+/// Rückfall wie vorher je Stufe (ADR-0012), nur abschnittsweise.
+fn run_chain(ctx: Option<&GpuContext>, input: Cow<[f32]>, chain: &[ChainStage<'_>]) -> Vec<f32> {
+    let mut current = input;
+    let mut index = 0;
+    while index < chain.len() {
+        let rest = &chain[index..];
+        let gpu_len = if ctx.is_some() {
+            rest.iter().take_while(|stage| stage.gpu.is_some()).count()
+        } else {
+            0
+        };
+        let (Some(ctx), 1..) = (ctx, gpu_len) else {
+            current = Cow::Owned((rest[0].cpu)(&current));
+            index += 1;
+            continue;
+        };
+        let section = &rest[..gpu_len];
+        let steps: Vec<&GpuStep> = section.iter().filter_map(|s| s.gpu.as_ref()).collect();
+        current = Cow::Owned(match dispatch::run_chain_f32(ctx, &steps, &current) {
+            Ok(pixels) => pixels,
+            Err(err) => {
+                tracing::warn!(error = %err, "GPU-Rendering fehlgeschlagen, nutze CPU-Fallback");
+                section
+                    .iter()
+                    .fold(current.into_owned(), |pixels, stage| (stage.cpu)(&pixels))
+            }
+        });
+        index += gpu_len;
+    }
+    current.into_owned()
 }
 
 #[cfg(test)]

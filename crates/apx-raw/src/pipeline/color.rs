@@ -109,6 +109,21 @@ pub fn srgb_gamma_inverse(encoded: f32) -> f32 {
     }
 }
 
+/// [`srgb_gamma_inverse`] für einen 16-Bit-Wert, per Tabelle.
+///
+/// Ein JPEG mit 20 Mio. Kanalwerten brauchte für `powf` je Wert rund
+/// 700 ms; die Tabelle mit allen 65.536 möglichen Eingaben wird einmal
+/// pro Prozess gefüllt und liefert dieselben Bits (siehe `DECISIONS.md`
+/// ADR-0083).
+pub fn srgb_u16_to_linear(v: u16) -> f32 {
+    static TABLE: std::sync::LazyLock<Box<[f32]>> = std::sync::LazyLock::new(|| {
+        (0..=u16::MAX)
+            .map(|v| srgb_gamma_inverse(v as f32 / 65535.0))
+            .collect()
+    });
+    TABLE[v as usize]
+}
+
 /// Wandelt einen `[0, 1]`-Gamma-korrigierten Wert in 16-Bit um.
 pub fn to_u16(gamma_corrected: f32) -> u16 {
     (gamma_corrected.clamp(0.0, 1.0) * 65535.0).round() as u16
@@ -173,6 +188,17 @@ mod tests {
             assert!(
                 (roundtrip - linear).abs() < 1e-4,
                 "Hin- und Rückweg sollten sich für {linear} nahezu aufheben, war {roundtrip}"
+            );
+        }
+    }
+
+    #[test]
+    fn u16_table_matches_powf_bit_for_bit() {
+        for v in 0..=u16::MAX {
+            assert_eq!(
+                srgb_u16_to_linear(v).to_bits(),
+                srgb_gamma_inverse(v as f32 / 65535.0).to_bits(),
+                "Tabelle weicht bei {v} ab"
             );
         }
     }

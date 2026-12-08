@@ -11,7 +11,6 @@
 //! desselben Pixels für die Luminanz-Berechnung).
 
 use bytemuck::{Pod, Zeroable};
-use rayon::prelude::*;
 
 use super::white_balance::WhiteBalanceParams;
 use crate::edl::v2::BasicAdjustments;
@@ -99,26 +98,25 @@ pub fn apply_cpu(
     adjustments: &BasicAdjustments,
 ) -> Vec<f32> {
     let params = BasicFusedParams::new(wb_gains, adjustments);
-    pixels
-        .par_chunks_exact(3)
-        .flat_map_iter(|rgb| {
-            let v_r = tonal(rgb[0], 0, &params);
-            let v_g = tonal(rgb[1], 1, &params);
-            let v_b = tonal(rgb[2], 2, &params);
+    crate::par::map_groups::<_, _, 3, 3>(pixels, |rgb| {
+        let v_r = tonal(rgb[0], 0, &params);
+        let v_g = tonal(rgb[1], 1, &params);
+        let v_b = tonal(rgb[2], 2, &params);
 
-            let luma = 0.299 * v_r + 0.587 * v_g + 0.114 * v_b;
-            let max_c = v_r.max(v_g).max(v_b);
-            let min_c = v_r.min(v_g).min(v_b);
-            let chroma = (max_c - min_c).clamp(0.0, 1.0);
-            let vibrance_factor = 1.0 + (params.vibrance / 100.0) * (1.0 - chroma);
-            let saturation_factor = 1.0 + params.saturation / 100.0;
-            let total_factor = vibrance_factor * saturation_factor;
+        let luma = 0.299 * v_r + 0.587 * v_g + 0.114 * v_b;
+        let max_c = v_r.max(v_g).max(v_b);
+        let min_c = v_r.min(v_g).min(v_b);
+        let chroma = (max_c - min_c).clamp(0.0, 1.0);
+        let vibrance_factor = 1.0 + (params.vibrance / 100.0) * (1.0 - chroma);
+        let saturation_factor = 1.0 + params.saturation / 100.0;
+        let total_factor = vibrance_factor * saturation_factor;
 
-            [v_r, v_g, v_b]
-                .into_iter()
-                .map(move |v| luma + (v - luma) * total_factor)
-        })
-        .collect()
+        [
+            luma + (v_r - luma) * total_factor,
+            luma + (v_g - luma) * total_factor,
+            luma + (v_b - luma) * total_factor,
+        ]
+    })
 }
 
 pub fn apply_gpu(
@@ -127,8 +125,17 @@ pub fn apply_gpu(
     wb_gains: WhiteBalanceParams,
     adjustments: &BasicAdjustments,
 ) -> Result<Vec<f32>> {
-    let params = BasicFusedParams::new(wb_gains, adjustments);
-    dispatch::run_compute_f32(ctx, "basic_fused", SHADER, "main", params, pixels, 64)
+    dispatch::run_chain_f32(ctx, &[&gpu_step(wb_gains, adjustments)], pixels)
+}
+
+/// Diese Stufe als Glied einer GPU-Kette (siehe `develop.rs`,
+/// ADR-0084): dieselben Parameter wie [`apply_gpu`], ohne Ausführung.
+pub fn gpu_step(wb_gains: WhiteBalanceParams, adjustments: &BasicAdjustments) -> dispatch::GpuStep {
+    dispatch::GpuStep::new(
+        "basic_fused",
+        SHADER,
+        BasicFusedParams::new(wb_gains, adjustments),
+    )
 }
 
 #[cfg(test)]

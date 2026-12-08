@@ -21,7 +21,6 @@
 //! Gewichtung, unabhängig von der Zonen-Luminanz.
 
 use bytemuck::{Pod, Zeroable};
-use rayon::prelude::*;
 
 use super::color_math::{gaussian_weight, hsl_to_rgb};
 use crate::edl::v2::{ColorGradingAdjustment, ColorGradingWheel};
@@ -128,13 +127,10 @@ fn tonal_shift(r: f32, g: f32, b: f32, params: &ColorGradingParams) -> (f32, f32
 /// CPU-Fallback — dieselbe Formel wie `color_grading.wgsl`.
 pub fn apply_cpu(pixels: &[f32], adjustment: &ColorGradingAdjustment) -> Vec<f32> {
     let params = ColorGradingParams::new(adjustment);
-    pixels
-        .par_chunks_exact(3)
-        .flat_map_iter(|rgb| {
-            let (r, g, b) = tonal_shift(rgb[0], rgb[1], rgb[2], &params);
-            [r, g, b]
-        })
-        .collect()
+    crate::par::map_groups::<_, _, 3, 3>(pixels, |rgb| {
+        let (r, g, b) = tonal_shift(rgb[0], rgb[1], rgb[2], &params);
+        [r, g, b]
+    })
 }
 
 pub fn apply_gpu(
@@ -142,8 +138,13 @@ pub fn apply_gpu(
     pixels: &[f32],
     adjustment: &ColorGradingAdjustment,
 ) -> Result<Vec<f32>> {
-    let params = ColorGradingParams::new(adjustment);
-    dispatch::run_compute_f32(ctx, "color_grading", SHADER, "main", params, pixels, 64)
+    dispatch::run_chain_f32(ctx, &[&gpu_step(adjustment)], pixels)
+}
+
+/// Diese Stufe als Glied einer GPU-Kette (siehe `develop.rs`,
+/// ADR-0084): dieselben Parameter wie [`apply_gpu`], ohne Ausführung.
+pub fn gpu_step(adjustment: &ColorGradingAdjustment) -> dispatch::GpuStep {
+    dispatch::GpuStep::new("color_grading", SHADER, ColorGradingParams::new(adjustment))
 }
 
 #[cfg(test)]

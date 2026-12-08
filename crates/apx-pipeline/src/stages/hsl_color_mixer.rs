@@ -21,7 +21,6 @@
 //! Kompilierzeit feste Größe).
 
 use bytemuck::{Pod, Zeroable};
-use rayon::prelude::*;
 
 use super::color_math::{circular_distance_degrees, gaussian_weight, hsl_to_rgb, rgb_to_hsl};
 use crate::edl::v2::{ColorMixerAdjustment, HslAdjustment};
@@ -173,13 +172,10 @@ pub fn apply_cpu(
     color_mixer: &ColorMixerAdjustment,
 ) -> Vec<f32> {
     let params = HslColorMixerParams::new(hsl, color_mixer);
-    pixels
-        .par_chunks_exact(3)
-        .flat_map_iter(|rgb| {
-            let (r, g, b) = tonal_shift(rgb[0], rgb[1], rgb[2], &params);
-            [r, g, b]
-        })
-        .collect()
+    crate::par::map_groups::<_, _, 3, 3>(pixels, |rgb| {
+        let (r, g, b) = tonal_shift(rgb[0], rgb[1], rgb[2], &params);
+        [r, g, b]
+    })
 }
 
 pub fn apply_gpu(
@@ -188,8 +184,17 @@ pub fn apply_gpu(
     hsl: &HslAdjustment,
     color_mixer: &ColorMixerAdjustment,
 ) -> Result<Vec<f32>> {
-    let params = HslColorMixerParams::new(hsl, color_mixer);
-    dispatch::run_compute_f32(ctx, "hsl_color_mixer", SHADER, "main", params, pixels, 64)
+    dispatch::run_chain_f32(ctx, &[&gpu_step(hsl, color_mixer)], pixels)
+}
+
+/// Diese Stufe als Glied einer GPU-Kette (siehe `develop.rs`,
+/// ADR-0084): dieselben Parameter wie [`apply_gpu`], ohne Ausführung.
+pub fn gpu_step(hsl: &HslAdjustment, color_mixer: &ColorMixerAdjustment) -> dispatch::GpuStep {
+    dispatch::GpuStep::new(
+        "hsl_color_mixer",
+        SHADER,
+        HslColorMixerParams::new(hsl, color_mixer),
+    )
 }
 
 #[cfg(test)]

@@ -2065,3 +2065,49 @@ Kontext-Neulesung (Ø 409.188/Turn). Fixkosten davon nur 58.600 (5,9 %).
 - **T9 — Offen:** die Abnahme. Gleiche Referenzaufgabe vorher/nachher,
   Kriterium `Turns × Ø-Kontext` halbiert **und** Nacharbeit nicht
   gestiegen.
+
+## Phase 43 — Dekodieren und Zielkante beschleunigt
+
+Siehe ADR-0083. `decode_linear` für eine 7-MP-JPEG: 1280 → 234–254 ms
+auf 55–58 ms, 2560 → 568–595 ms auf 88–92 ms, 4096 → 336–346 ms auf
+104–108 ms.
+
+- **S1 — Lanczos3 über `fast_image_resize`** (SIMD, mehrkernig),
+  `apx-raw/src/resize.rs`, Rückfall auf `image`. ✔ erledigt
+- **S2 — Gamma-Umkehrung per Tabelle**, bitgleich zu `powf`.
+  ✔ erledigt
+- **S3 — Zielkante nach sichtbarer Bildgröße**
+  (`computeTargetEdge`, `PhotoDto.orientation`). ✔ erledigt
+- **S4 — Offen:** Transport über `apx://develop` messen; Kopie beim
+  Body (`(*bytes).clone()`) vermeiden, falls messbar.
+  **Gemessen (ADR-0083, Nachtrag):** Body rund 40 ms, kein Engpass.
+  ✔ erledigt
+
+## Phase 44 — Renderpfad beschleunigt
+
+Siehe ADR-0084. Gesamtrender mit der EDL aus der App, 7-MP-JPEG.
+
+| Kante | vorher | nachher, GPU | nachher, CPU |
+| --- | --- | --- | --- |
+| 1280 | 178 ms | 76 ms | ~98 ms |
+| 2560 | 669 ms | ~290 ms | ~370 ms |
+| 4096 | 1.314 ms | 474–545 ms | 724–788 ms |
+
+- **S1 — Vorbelegte Puffer** statt `flat_map_iter().collect()`
+  (`par.rs`). Betrifft Farbkonvertierung, Kalibrierung, Color Grading,
+  HSL, basic_fused, Kurven und Masken. ✔ erledigt
+- **S2 — LUT parallel.** ✔ erledigt
+- **S3 — Neutrale Masken überspringen.** ✔ erledigt
+- **S4 — GPU-Kette** (`Workspace::run_chain`): Kalibrierung bis
+  Effekte laufen mit einem Hochladen und einem Zurücklesen.
+  ✔ erledigt
+- **S5 — Offen:** Weitere `flat_map_iter`-Stellen umstellen:
+  - effects, details, geometry
+  - frequency_separation, lens_corrections, local_contrast
+  - virtual_aperture
+- **S6 — Offen:** Masken rechnen ihre Anpassungen über das ganze Bild,
+  auch dort, wo die Alpha 0 ist. Punktweise Stufen ließen sich auf
+  den Bereich mit Alpha > 0 beschränken.
+- **S7 — Offen, Bildfehler:** Masken wenden den
+  Aufnahme-Weißabgleich ein zweites Mal an (ADR-0084, „Befund“). Bei
+  RAW mit Koeffizienten ≠ 1 färbt sich der Maskenbereich um.

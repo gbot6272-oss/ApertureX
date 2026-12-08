@@ -25,6 +25,51 @@ export function computeBaseScale(mode: "fit" | "fill", containerW: number, conta
   return mode === "fill" ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
 }
 
+/** Zielkante (lange Bildkante in Gerätepixeln), in der die
+ * hochauflösende Fassung angefordert wird.
+ *
+ * Bis Phase 43 war das stets die lange Container-Kante — unabhängig vom
+ * Seitenverhältnis des Bildes. Ein Hochformat-Foto in einem
+ * Querformat-Fenster belegt aber nur die Containerhöhe; seine lange Kante
+ * ist auf dem Bildschirm kürzer als die lange Container-Kante. Die alte
+ * Formel ließ dafür ein Vielfaches der sichtbaren Pixel dekodieren,
+ * rendern und übertragen (siehe `DECISIONS.md` ADR-0083).
+ *
+ * Neu: die tatsächlich dargestellte lange Bildkante, aber nie mehr als
+ * nach der alten Formel. Die Katalogmaße sind die Maße in der Datei; bei
+ * EXIF-Orientierung 5–8 steht das Bild gedreht auf dem Schirm. Ist die
+ * Orientierung unbekannt, zählt die größere der beiden Lagen.
+ * `exact = false` (hineingezoomt, Freistellung, Drehung …) behält die
+ * alte Formel, damit nichts unschärfer wird. */
+export function computeTargetEdge(
+  mode: "fit" | "fill",
+  containerW: number,
+  containerH: number,
+  dpr: number,
+  imgW: number,
+  imgH: number,
+  orientation: number | undefined,
+  exact: boolean,
+  minEdge: number,
+  maxEdge: number,
+): number {
+  const containerEdge = Math.max(containerW, containerH) * dpr;
+  let shownEdge = containerEdge;
+  if (exact && imgW > 0 && imgH > 0 && containerW > 0 && containerH > 0) {
+    const longEdge = Math.max(imgW, imgH);
+    const asIs = longEdge * computeBaseScale(mode, containerW, containerH, imgW, imgH);
+    const turned = longEdge * computeBaseScale(mode, containerW, containerH, imgH, imgW);
+    const shown =
+      orientation === undefined
+        ? Math.max(asIs, turned)
+        : orientation >= 5 && orientation <= 8
+          ? turned
+          : asIs;
+    shownEdge = Math.min(containerEdge, shown * dpr);
+  }
+  return Math.round(Math.min(maxEdge, Math.max(minEdge, shownEdge)));
+}
+
 /** Nächsthöhere/-niedrigere Stufe auf der Zoom-Leiter, inklusive der
  * aktuellen "Einpassen"-Skalierung als zusätzlichem Sprungpunkt. */
 export function nextZoomStep(current: number, direction: 1 | -1, fitScale: number): number {

@@ -15,28 +15,21 @@
 //! sobald ein konkreter Aufrufer (z. B. eine Bildschirmprofil-Anzeige)
 //! existiert.
 
-use rayon::prelude::*;
-
 /// Wendet die feste 3×3-Kamera→sRGB-Matrix und die sRGB-Gammakurve auf
 /// einen interleaved linear-Kamera-RGB-`f32`-Puffer (`3 * width * height`
 /// Elemente) an und quantisiert das Ergebnis auf interleaved RGBA8
 /// (`4 * width * height` Bytes, Alpha immer `255` — undurchsichtiges
 /// Foto).
 pub fn linear_camera_rgb_to_srgb_rgba8(pixels: &[f32], matrix: [[f32; 3]; 3]) -> Vec<u8> {
-    pixels
-        .par_chunks_exact(3)
-        .flat_map_iter(|rgb| {
-            let transformed = [
-                matrix[0][0] * rgb[0] + matrix[0][1] * rgb[1] + matrix[0][2] * rgb[2],
-                matrix[1][0] * rgb[0] + matrix[1][1] * rgb[1] + matrix[1][2] * rgb[2],
-                matrix[2][0] * rgb[0] + matrix[2][1] * rgb[1] + matrix[2][2] * rgb[2],
-            ];
-            transformed
-                .into_iter()
-                .map(|v| (apx_raw::srgb_gamma(v) * 255.0).round() as u8)
-                .chain(std::iter::once(255u8))
-        })
-        .collect()
+    let encode = |v: f32| (apx_raw::srgb_gamma(v) * 255.0).round() as u8;
+    crate::par::map_groups::<_, _, 3, 4>(pixels, |rgb| {
+        [
+            encode(matrix[0][0] * rgb[0] + matrix[0][1] * rgb[1] + matrix[0][2] * rgb[2]),
+            encode(matrix[1][0] * rgb[0] + matrix[1][1] * rgb[1] + matrix[1][2] * rgb[2]),
+            encode(matrix[2][0] * rgb[0] + matrix[2][1] * rgb[1] + matrix[2][2] * rgb[2]),
+            255u8,
+        ]
+    })
 }
 
 #[cfg(test)]

@@ -42,7 +42,6 @@
 //! wie `stages::repair`s `ContentAwareFill`/`AiInpaint`.
 
 use bytemuck::{Pod, Zeroable};
-use rayon::prelude::*;
 
 use super::color_math::{
     circular_distance_degrees, gaussian_weight, hsl_to_rgb, hsv6_to_rgb, rgb_to_hsl, rgb_to_hsv6,
@@ -354,13 +353,10 @@ fn apply_tone_curve(value: f32, points: &[[f32; 2]]) -> f32 {
 pub fn apply_cpu(pixels: &[f32], adjustment: &CalibrationAdjustment) -> Vec<f32> {
     let params = CalibrationParams::new(adjustment);
     let dcp = adjustment.dcp_profile.as_ref();
-    pixels
-        .par_chunks_exact(3)
-        .flat_map_iter(|rgb| {
-            let (r, g, b) = tonal_shift(rgb[0], rgb[1], rgb[2], &params, dcp);
-            [r, g, b]
-        })
-        .collect()
+    crate::par::map_groups::<_, _, 3, 3>(pixels, |rgb| {
+        let (r, g, b) = tonal_shift(rgb[0], rgb[1], rgb[2], &params, dcp);
+        [r, g, b]
+    })
 }
 
 pub fn apply_gpu(
@@ -368,13 +364,25 @@ pub fn apply_gpu(
     pixels: &[f32],
     adjustment: &CalibrationAdjustment,
 ) -> Result<Vec<f32>> {
-    if adjustment.dcp_profile.is_some() {
-        // Variable-große Tabelle, passt nicht ins feste GPU-Uniform-
-        // Layout dieses Moduls (siehe Moduldoku) — läuft CPU-seitig.
-        return Ok(apply_cpu(pixels, adjustment));
+    match gpu_step(adjustment) {
+        Some(step) => dispatch::run_chain_f32(ctx, &[&step], pixels),
+        None => Ok(apply_cpu(pixels, adjustment)),
     }
-    let params = CalibrationParams::new(adjustment);
-    dispatch::run_compute_f32(ctx, "calibration", SHADER, "main", params, pixels, 64)
+}
+
+/// Diese Stufe als Glied einer GPU-Kette (siehe `develop.rs`,
+/// ADR-0084). `None` mit DCP-Profil: die Tabelle hat variable Grösse,
+/// passt nicht ins feste GPU-Uniform-Layout dieses Moduls (siehe
+/// Moduldoku) und läuft deshalb CPU-seitig.
+pub fn gpu_step(adjustment: &CalibrationAdjustment) -> Option<dispatch::GpuStep> {
+    if adjustment.dcp_profile.is_some() {
+        return None;
+    }
+    Some(dispatch::GpuStep::new(
+        "calibration",
+        SHADER,
+        CalibrationParams::new(adjustment),
+    ))
 }
 
 #[cfg(test)]

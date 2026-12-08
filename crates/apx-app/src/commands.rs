@@ -45,6 +45,10 @@ pub struct PhotoDto {
     pub file_size: u64,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// EXIF-Orientierung (1–8). `width`/`height` sind die Maße in der
+    /// Datei; bei 5–8 steht das Bild auf dem Schirm hochkant. Das Frontend
+    /// braucht das für die Zielkante (`DECISIONS.md` ADR-0083).
+    pub orientation: u16,
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
     pub lens: Option<String>,
@@ -96,6 +100,7 @@ impl From<apx_catalog::Photo> for PhotoDto {
             video_codec: photo.video_codec,
             has_audio: photo.has_audio,
             frame_rate: photo.frame_rate,
+            orientation: photo.orientation,
             id: photo.id.to_string(),
             filename: photo.filename,
             file_size: photo.file_size,

@@ -13,6 +13,9 @@ thiserror.workspace = true
 tracing.workspace = true
 time.workspace = true
 image.workspace = true
+# SIMD- und mehrkernige Lanczos3-Skalierung; `image`s eigene war der
+# größte Einzelposten beim Dekodieren (siehe DECISIONS.md ADR-0083).
+fast_image_resize = { version = "6.1", features = ["image", "rayon"] }
 # RAW-Formatunterstützung. LGPL-2.1 — bewusste Ausnahme, siehe DECISIONS.md ADR-0002.
 rawler = "0.7"
 kamadak-exif = "0.6"

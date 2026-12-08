@@ -31,6 +31,9 @@ export interface PhotoDto {
   file_size: number;
   width: number | null;
   height: number | null;
+  /** EXIF-Orientierung (1–8); bei 5–8 sind `width`/`height` gegenüber
+   * der Anzeige vertauscht. Fehlt nur in alten Testdaten. */
+  orientation?: number;
   camera_make: string | null;
   camera_model: string | null;
   lens: string | null;

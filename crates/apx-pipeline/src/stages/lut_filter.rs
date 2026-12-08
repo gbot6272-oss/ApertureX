@@ -18,6 +18,8 @@
 //! technischer Farbraum-Konvertierung) ist der Unterschied zur
 //! aufwendigeren tetraedrischen Interpolation visuell nicht relevant.
 
+use rayon::prelude::*;
+
 use crate::edl::v4::{LutFilterAdjustment, LutFilterStroke};
 
 /// Inhalts-Hash für [`crate::edl::LutFilterData::id`] — identifiziert eine
@@ -193,32 +195,37 @@ pub fn apply(base: &[u8], width: u32, height: u32, adjustment: &LutFilterAdjustm
 
     let n = (width as usize) * (height as usize);
     let mut out = base.to_vec();
-    for i in 0..n.min(base.len() / 4) {
-        let local_weight = match &stroke_weights {
-            Some(weights) => weights[i],
-            None => 1.0,
-        };
-        let weight = local_weight * strength;
-        if weight <= 0.0 {
-            continue;
-        }
+    let active = n.min(base.len() / 4) * 4;
+    // Pixel sind unabhängig voneinander — parallel über alle Kerne
+    // (vorher einkernig, ~300 ms bei 7 MP; siehe `DECISIONS.md` ADR-0084).
+    out[..active]
+        .par_chunks_exact_mut(4)
+        .enumerate()
+        .for_each(|(i, px)| {
+            let local_weight = match &stroke_weights {
+                Some(weights) => weights[i],
+                None => 1.0,
+            };
+            let weight = local_weight * strength;
+            if weight <= 0.0 {
+                return;
+            }
 
-        let px = i * 4;
-        let r = base[px] as f32 / 255.0;
-        let g = base[px + 1] as f32 / 255.0;
-        let b = base[px + 2] as f32 / 255.0;
+            let r = px[0] as f32 / 255.0;
+            let g = px[1] as f32 / 255.0;
+            let b = px[2] as f32 / 255.0;
 
-        let nr = ((r - dmin[0]) / dspan[0]).clamp(0.0, 1.0);
-        let ng = ((g - dmin[1]) / dspan[1]).clamp(0.0, 1.0);
-        let nb = ((b - dmin[2]) / dspan[2]).clamp(0.0, 1.0);
+            let nr = ((r - dmin[0]) / dspan[0]).clamp(0.0, 1.0);
+            let ng = ((g - dmin[1]) / dspan[1]).clamp(0.0, 1.0);
+            let nb = ((b - dmin[2]) / dspan[2]).clamp(0.0, 1.0);
 
-        let looked_up = sample_lut(&lut.table, lut.size, nr, ng, nb);
+            let looked_up = sample_lut(&lut.table, lut.size, nr, ng, nb);
 
-        out[px] = ((r + (looked_up[0] - r) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
-        out[px + 1] = ((g + (looked_up[1] - g) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
-        out[px + 2] = ((b + (looked_up[2] - b) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
-        // Alpha bleibt unverändert (`out[px + 3]`).
-    }
+            px[0] = ((r + (looked_up[0] - r) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+            px[1] = ((g + (looked_up[1] - g) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+            px[2] = ((b + (looked_up[2] - b) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+            // Alpha bleibt unverändert (`px[3]`).
+        });
     out
 }
 

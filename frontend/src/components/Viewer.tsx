@@ -28,6 +28,7 @@ import { applyPaperWhite, type SoftProofSettings } from "../lib/softProof";
 import {
   clampZoom,
   computeBaseScale,
+  computeTargetEdge,
   imageOrigin,
   nextZoomStep,
   panForZoomAtCursor,
@@ -228,14 +229,30 @@ export function Viewer() {
   const containerSize = useElementSize(containerRef);
 
   const dpr = window.devicePixelRatio || 1;
-  const targetFullEdge = Math.round(
-    Math.min(
-      MAX_FULL_EDGE,
-      Math.max(
-        MIN_FULL_EDGE,
-        Math.max(containerSize.width, containerSize.height) * dpr,
-      ),
-    ),
+  // Nur ohne Zoom und ohne Geometrie-Eingriffe ist die dargestellte
+  // Bildgröße aus Katalogmaßen und Container exakt ableitbar (ADR-0083).
+  const geometry = developPanelOpen ? developEdl.geometry : null;
+  const exactTargetEdge =
+    fitMode !== "manual" &&
+    (!geometry ||
+      (geometry.crop.x === 0 &&
+        geometry.crop.y === 0 &&
+        geometry.crop.width === 1 &&
+        geometry.crop.height === 1 &&
+        geometry.angle_degrees === 0 &&
+        !geometry.canvas_extension &&
+        !geometry.content_aware_scale));
+  const targetFullEdge = computeTargetEdge(
+    fitMode === "fill" ? "fill" : "fit",
+    containerSize.width,
+    containerSize.height,
+    dpr,
+    photo?.width ?? 0,
+    photo?.height ?? 0,
+    photo?.orientation,
+    exactTargetEdge,
+    MIN_FULL_EDGE,
+    MAX_FULL_EDGE,
   );
 
   const thumbUrl = photo ? previewUrl(photo.id, 0) : null;

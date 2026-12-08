@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { clampZoom, computeBaseScale, imageOrigin, nextZoomStep, panForZoomAtCursor, ZOOM_STEPS } from "./viewerMath";
+import { clampZoom, computeBaseScale, computeTargetEdge, imageOrigin, nextZoomStep, panForZoomAtCursor, ZOOM_STEPS } from "./viewerMath";
 
 describe("computeBaseScale", () => {
   it("fit: waehlt den kleineren Skalierungsfaktor, damit das ganze Bild sichtbar bleibt", () => {
@@ -91,5 +91,50 @@ describe("panForZoomAtCursor", () => {
     const result = panForZoomAtCursor({ x: 30, y: 40 }, 200, 100, 100, 50, 1, 1, pan);
     expect(result.x).toBeCloseTo(pan.x);
     expect(result.y).toBeCloseTo(pan.y);
+  });
+});
+
+describe("computeTargetEdge", () => {
+  const edge = (
+    mode: "fit" | "fill",
+    cw: number,
+    ch: number,
+    dpr: number,
+    w: number,
+    h: number,
+    orientation: number | undefined,
+    exact = true,
+  ) => computeTargetEdge(mode, cw, ch, dpr, w, h, orientation, exact, 1024, 4096);
+
+  it("Hochformat im Querformat-Container: lange Bildkante = Containerhöhe, nicht Containerbreite", () => {
+    // 1980x3520 in 1600x1000 CSS-Pixeln bei dpr 1.5: sichtbar sind
+    // 1000 * 1.5 = 1500 Gerätepixel lange Kante, nicht 2400.
+    expect(edge("fit", 1600, 1000, 1.5, 1980, 3520, 1)).toBe(1500);
+  });
+
+  it("EXIF 6: quer gespeichert, hochkant angezeigt", () => {
+    expect(edge("fit", 1600, 1000, 1.5, 3520, 1980, 6)).toBe(1500);
+    expect(edge("fit", 1600, 1000, 1.5, 3520, 1980, 1)).toBe(2400);
+  });
+
+  it("Orientierung unbekannt: die größere der beiden Lagen", () => {
+    expect(edge("fit", 1600, 1000, 1.5, 1980, 3520, undefined)).toBe(2400);
+  });
+
+  it("nie mehr als die lange Container-Kante", () => {
+    expect(edge("fill", 1600, 1000, 1, 1980, 3520, 1)).toBe(1600);
+  });
+
+  it("nicht exakt (Zoom, Freistellung): alte Formel", () => {
+    expect(edge("fit", 1600, 1000, 1.5, 1980, 3520, 1, false)).toBe(2400);
+  });
+
+  it("ohne Katalogmaße: alte Formel", () => {
+    expect(edge("fit", 1600, 1000, 1.5, 0, 0, 1)).toBe(2400);
+  });
+
+  it("Untergrenze und Obergrenze greifen", () => {
+    expect(edge("fit", 400, 300, 1, 1980, 3520, 1)).toBe(1024);
+    expect(edge("fit", 3000, 3000, 2, 1980, 3520, 1)).toBe(4096);
   });
 });

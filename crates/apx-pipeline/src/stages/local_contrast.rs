@@ -76,13 +76,22 @@ pub fn apply_gpu(
     texture: f32,
     clarity: f32,
 ) -> Result<Vec<f32>> {
-    let params = LocalContrastParams {
-        width,
-        height,
-        texture,
-        clarity,
-    };
-    dispatch::run_compute_f32(ctx, "local_contrast", SHADER, "main", params, pixels, 64)
+    dispatch::run_chain_f32(ctx, &[&gpu_step(width, height, texture, clarity)], pixels)
+}
+
+/// Diese Stufe als Glied einer GPU-Kette (siehe `develop.rs`,
+/// ADR-0084): dieselben Parameter wie [`apply_gpu`], ohne Ausführung.
+pub fn gpu_step(width: u32, height: u32, texture: f32, clarity: f32) -> dispatch::GpuStep {
+    dispatch::GpuStep::new(
+        "local_contrast",
+        SHADER,
+        LocalContrastParams {
+            width,
+            height,
+            texture,
+            clarity,
+        },
+    )
 }
 
 #[cfg(test)]

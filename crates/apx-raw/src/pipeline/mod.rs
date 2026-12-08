@@ -32,7 +32,7 @@ use color::{cam_to_srgb_matrix, to_u16, ColorPipeline};
 // Formel für den neuen Entwickeln-Renderpfad ein zweites Mal
 // abzuschreiben (siehe `DECISIONS.md` ADR-0019).
 pub use color::srgb_gamma;
-use color::srgb_gamma_inverse;
+use color::srgb_u16_to_linear;
 use demosaic::{demosaic_full, demosaic_half};
 
 /// Ergebnis von [`decode`]: interleaved 16-Bit-RGB, Zeile für Zeile,
@@ -140,7 +140,7 @@ pub fn decode_linear(path: &Path, max_edge: Option<u32>) -> Result<LinearImage> 
             let pixels = decoded
                 .pixels
                 .iter()
-                .map(|&v| srgb_gamma_inverse(v as f32 / 65535.0))
+                .map(|&v| srgb_u16_to_linear(v))
                 .collect();
             Ok(LinearImage {
                 width: decoded.width,
@@ -230,8 +230,7 @@ fn downsample_linear_if_needed(
                     .to_string(),
             }
         })?;
-    let resized =
-        image::imageops::resize(&buffer, new_w, new_h, image::imageops::FilterType::Lanczos3);
+    let resized = crate::resize::rgb_f32(&buffer, new_w, new_h);
 
     Ok(LinearImage {
         width: new_w,
@@ -399,8 +398,7 @@ fn downsample_if_needed(path: &Path, image: DecodedImage, max_edge: u32) -> Resu
                     .to_string(),
             }
         })?;
-    let resized =
-        image::imageops::resize(&buffer, new_w, new_h, image::imageops::FilterType::Lanczos3);
+    let resized = crate::resize::rgb16(&buffer, new_w, new_h);
 
     Ok(DecodedImage {
         width: new_w,

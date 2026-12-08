@@ -781,6 +781,51 @@ mod tests {
         }
     }
 
+    /// Hält die drei Timing-Tests unten voneinander fern. Jeder belegt
+    /// alle Kerne (rayon, und auf einem Software-Adapter auch der „GPU"-
+    /// Lauf); parallel gestartet messen sie sich gegenseitig mit.
+    static TIMING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn timing_lock() -> std::sync::MutexGuard<'static, ()> {
+        // Ein fehlgeschlagener Timing-Test vergiftet den Mutex; die
+        // übrigen sollen trotzdem messen statt mitzufallen.
+        TIMING_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Zeitschranke für die GPU-Messung der Timing-Tests unten.
+    ///
+    /// Ohne Grafikkarte wählt wgpu einen Software-Rasterisierer
+    /// (`DeviceType::Cpu`): unter Windows WARP („Microsoft Basic Render
+    /// Driver"), unter Linux llvmpipe. Dort misst der Test eine
+    /// CPU-Emulation der GPU unter der Last der parallel laufenden Tests,
+    /// keine GPU. Gemessen (CI-Lauf 38175150273 und lokal mit
+    /// erzwungenem WARP, je 2048×1365):
+    ///
+    /// | Test | llvmpipe (CI) | WARP (CI) | WARP (lokal, 4 Läufe) |
+    /// | --- | --- | --- | --- |
+    /// | Standardkante | 0,27 s | 5,55 s | 5,0–5,1 s |
+    /// | alle Phase-4-Stufen | 2,6 s | 58,5 s | 66–81 s |
+    /// | fünf Masken | 6,1 s | 11,8 s | 8,6–10,6 s |
+    ///
+    /// WARP ist also bis zu rund 25× langsamer als llvmpipe und streut
+    /// zwischen Läufen um ±20 %. Ein Aufwärmlauf hilft nicht: der erste
+    /// Lauf war nicht langsamer als die folgenden, die Zeit steckt in der
+    /// Ausführung, nicht in der Shader-Übersetzung. Deshalb gilt für
+    /// Software-Adapter eine eigene, großzügige Schranke, die nur Hänger
+    /// und grobe Ausreißer fängt; auf echter Hardware bleibt die
+    /// ursprüngliche Schranke. Die Messung des CPU-Rückfalls behält ihre
+    /// Schranke auf allen Plattformen.
+    fn gpu_time_limit(ctx: &GpuContext, hardware_ms: u64, software_ms: u64) -> std::time::Duration {
+        let ms = if ctx.adapter_info.device_type == wgpu::DeviceType::Cpu {
+            software_ms
+        } else {
+            hardware_ms
+        };
+        std::time::Duration::from_millis(ms)
+    }
+
     /// Ehrliche Performance-Messung für das 16-ms-Ziel (`SPEC.md` §2.4,
     /// `PLAN.md` Phase 2 Schritt 7): misst nur `render_rgba8` selbst (der
     /// Teil, der bei *jedem* Regler-Tick läuft — der teure Dekodier-Schritt
@@ -795,6 +840,7 @@ mod tests {
     /// `DECISIONS.md`, Ehrlichkeits-Hinweis unten).
     #[test]
     fn render_rgba8_timing_on_synthetic_standard_edge_image() {
+        let _serial = timing_lock();
         let ctx = GpuContext::new_blocking().ok();
         if ctx.is_none() {
             eprintln!("übersprungen: kein GPU-Adapter in dieser Umgebung verfügbar");
@@ -839,9 +885,11 @@ mod tests {
             // Sehr großzügige Schranke (kein hartes 16-ms-Versprechen,
             // siehe Doku oben) — soll nur eine eklatante Regression
             // fangen, nicht auf dieser Sandbox-Hardware kalibriert sein.
+            // Software-Adapter: siehe `gpu_time_limit`.
+            let limit = gpu_time_limit(ctx, 2000, 30_000);
             assert!(
-                elapsed.as_millis() < 2000,
-                "GPU-Rendering ungewöhnlich langsam: {elapsed:?}"
+                elapsed < limit,
+                "GPU-Rendering ungewöhnlich langsam: {elapsed:?} (Schranke {limit:?})"
             );
         }
 
@@ -869,6 +917,7 @@ mod tests {
     /// Sandbox, generöse Zeitschranke nur als Regressionswächter).
     #[test]
     fn render_rgba8_timing_with_all_phase4_stages_active() {
+        let _serial = timing_lock();
         let ctx = GpuContext::new_blocking().ok();
         if ctx.is_none() {
             eprintln!("übersprungen: kein GPU-Adapter in dieser Umgebung verfügbar");
@@ -1040,9 +1089,13 @@ mod tests {
             // echte GPU-Hardware. Die Schranke ist entsprechend großzügig
             // gewählt (reiner Regressionswächter, keine Aussage über das
             // 16-ms-Ziel auf echter Hardware, siehe Moduldoku oben).
+            // Unter Windows ohne Grafikkarte läuft dieselbe Arbeit auf
+            // WARP, rund 25× langsamer als llvmpipe — siehe
+            // `gpu_time_limit`.
+            let limit = gpu_time_limit(ctx, 10_000, 240_000);
             assert!(
-                elapsed.as_millis() < 10_000,
-                "GPU-Rendering mit allen Phase-4-Stufen ungewöhnlich langsam: {elapsed:?}"
+                elapsed < limit,
+                "GPU-Rendering mit allen Phase-4-Stufen ungewöhnlich langsam: {elapsed:?} (Schranke {limit:?})"
             );
         }
 
@@ -1071,6 +1124,7 @@ mod tests {
     /// Regressionswächter, kein hartes 16-ms-Versprechen).
     #[test]
     fn render_rgba8_timing_with_several_masks_active() {
+        let _serial = timing_lock();
         use crate::edl::{
             BlendMode, ColorGradingAdjustment, ColorGradingWheel, ColorMixerAdjustment,
             ColorMixerRegion, CurveChannel, CurvesAdjustment, DetailsAdjustment, HslAdjustment,
@@ -1253,9 +1307,10 @@ mod tests {
             // selbst — läuft also ohnehin komplett CPU-seitig, egal ob
             // `ctx` gesetzt ist; die Schranke deckt trotzdem den Fall ab,
             // in dem ein künftiger GPU-Pfad hinzukommt).
+            let limit = gpu_time_limit(ctx, 20_000, 60_000);
             assert!(
-                elapsed.as_millis() < 20_000,
-                "GPU-Rendering mit fünf aktiven Masken ungewöhnlich langsam: {elapsed:?}"
+                elapsed < limit,
+                "GPU-Rendering mit fünf aktiven Masken ungewöhnlich langsam: {elapsed:?} (Schranke {limit:?})"
             );
         }
 

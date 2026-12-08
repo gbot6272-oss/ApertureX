@@ -343,11 +343,12 @@ pub fn render_rgba8(
         // Arbeitsraum).
         effected
     } else {
+        // Ohne `as_shot_wb_coeffs`: der Aufnahme-Weißabgleich steckt
+        // schon in `effected` (PLAN Phase 44 S7).
         masks::apply_all(
             &effected,
             linear.width,
             linear.height,
-            linear.as_shot_wb_coeffs,
             &edl.masks,
             &edl.mask_groups,
         )
@@ -514,6 +515,122 @@ mod tests {
             pixels: vec![value; 2 * 2 * 3],
             as_shot_wb_coeffs: [1.0, 1.0, 1.0, 1.0],
             cam_to_srgb: IDENTITY,
+        }
+    }
+
+    /// Maske, die das ganze Bild deckt (Radialverlauf mit riesigem
+    /// Radius, wie in `stages::masks`' Tests).
+    fn full_coverage_mask(adjustments: crate::edl::v3::MaskAdjustments) -> crate::edl::v3::Mask {
+        use crate::edl::v3::{
+            BlendMode, Mask, MaskCombine, MaskComponent, MaskGeometry, OverlayColor,
+        };
+        Mask {
+            id: "voll".to_string(),
+            name: "Voll".to_string(),
+            components: vec![MaskComponent {
+                geometry: MaskGeometry::RadialGradient {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 10.0,
+                    radius_y: 10.0,
+                    angle_degrees: 0.0,
+                    feather: 0.0,
+                },
+                combine: MaskCombine::Add,
+                invert: false,
+            }],
+            adjustments,
+            opacity: 100.0,
+            feather: 0.0,
+            invert: false,
+            blend_mode: BlendMode::Normal,
+            visible: true,
+            group_id: None,
+            overlay_color: OverlayColor::Red,
+        }
+    }
+
+    /// PLAN Phase 44 S7: Masken laufen nach dem globalen Weißabgleich
+    /// und dürfen die Aufnahme-Koeffizienten nicht ein zweites Mal
+    /// anwenden. Bei RAW (Koeffizienten ≠ 1) hat sich sonst selbst eine
+    /// neutrale Maske ihren Bereich umgefärbt — hier R ×2 und B ×1,5.
+    #[test]
+    fn neutral_mask_on_raw_does_not_apply_as_shot_white_balance_twice() {
+        let linear = LinearImage {
+            as_shot_wb_coeffs: [2.0, 1.0, 1.5, 1.0],
+            ..flat_gray_linear_image(0.1)
+        };
+        let without_mask = EdlV4::neutral();
+        let with_mask = EdlV4 {
+            masks: vec![full_coverage_mask(
+                crate::edl::v3::MaskAdjustments::neutral(),
+            )],
+            ..EdlV4::neutral()
+        };
+
+        let reference = render_rgba8(None, &linear, &without_mask).expect("ohne Maske");
+        let masked = render_rgba8(None, &linear, &with_mask).expect("mit Maske");
+
+        // Vorbedingung: der Aufnahme-Weißabgleich wirkt überhaupt, sonst
+        // wäre der Vergleich unten nichtssagend.
+        assert!(
+            reference.pixels[0] > reference.pixels[1],
+            "R muss nach dem Weißabgleich heller sein als G: {:?}",
+            &reference.pixels[..4]
+        );
+        for (i, (a, b)) in masked
+            .pixels
+            .iter()
+            .zip(reference.pixels.iter())
+            .enumerate()
+        {
+            assert!(
+                a.abs_diff(*b) <= 1,
+                "Kanal {i}: mit neutraler Maske {a}, ohne Maske {b}"
+            );
+        }
+    }
+
+    /// Eine Weißabgleich-Verschiebung in der Maske wirkt relativ zum
+    /// bereits abgeglichenen Bild — unabhängig davon, welche
+    /// Aufnahme-Koeffizienten das Foto hat. Verglichen wird das
+    /// Verhältnis Maske/ohne Maske je Kanal bei RAW-Koeffizienten mit
+    /// demselben Verhältnis bei Koeffizienten 1.
+    #[test]
+    fn mask_white_balance_shift_is_relative_to_the_balanced_image() {
+        let mut adjustments = crate::edl::v3::MaskAdjustments::neutral();
+        adjustments.basic.white_balance = WhiteBalanceAdjustment {
+            temp_shift_kelvin: 1500.0,
+            tint_shift: 0.0,
+        };
+        let with_mask = EdlV4 {
+            masks: vec![full_coverage_mask(adjustments)],
+            ..EdlV4::neutral()
+        };
+
+        let ratios = |coeffs: [f32; 4]| -> [f32; 3] {
+            let linear = LinearImage {
+                as_shot_wb_coeffs: coeffs,
+                ..flat_gray_linear_image(0.1)
+            };
+            let plain = render_rgba8(None, &linear, &EdlV4::neutral()).expect("ohne Maske");
+            let masked = render_rgba8(None, &linear, &with_mask).expect("mit Maske");
+            std::array::from_fn(|c| f32::from(masked.pixels[c]) / f32::from(plain.pixels[c]))
+        };
+
+        let raw = ratios([2.0, 1.0, 1.5, 1.0]);
+        let unit = ratios([1.0, 1.0, 1.0, 1.0]);
+        assert!(
+            unit[0] > 1.0 && unit[2] < 1.0,
+            "Verschiebung wirkt: {unit:?}"
+        );
+        for c in 0..3 {
+            assert!(
+                (raw[c] - unit[c]).abs() < 0.05,
+                "Kanal {c}: Verhältnis bei RAW {}, bei Koeffizienten 1 {}",
+                raw[c],
+                unit[c]
+            );
         }
     }
 
